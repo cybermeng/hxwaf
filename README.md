@@ -20,11 +20,12 @@
 | [技术路线与总体架构](docs/ARCHITECTURE.md) | 路线对比、技术拼图、总体架构、工程铁律 |
 | [技术架构](docs/TECHNICAL_ARCHITECTURE.md) | NFR、组件、流水线、规则引擎、分发、扩展性、降级、自身安全、基准规范 |
 | [部署架构](docs/DEPLOYMENT.md) | 接入模式、全局拓扑、Cell、L4、节点规格、容量规划、发布流水线、接入流程 |
+| [遗留与复杂部署适配指南](docs/LEGACY_ADAPTATION.md) | 4 级环境画像、拓扑能力矩阵、C+/E/F 过渡模式、多 CDN/L4/协议/编码兼容、旧 WAF 迁移、离线部署 |
 | [运维手册](docs/OPERATIONS.md) | SLO、指标、日志、告警、Kill Switch、Runbook、变更管理、演练 |
 | [路线图](docs/ROADMAP.md) | M0 ~ v1.0 分版本范围、生产验证、验收门禁与回滚方案 |
 | [技术雷达](docs/TECH_RADAR.md) | Adopt / Trial / Assess / Hold 与复审机制 |
 | [架构决策记录](docs/adr/README.md) | 关键技术决策 |
-| [文档审核报告](docs/REVIEW-2026-12.md) | 首版文档审核发现与修订记录 |
+| [文档审核报告](docs/REVIEW-2026-12.md) | 文档多轮审核发现与修订记录 |
 
 ## 待确认的关键决策
 
@@ -34,4 +35,5 @@
 | v0.1 首批验证形态 | 透明反向代理 / 旁路镜像 | **先镜像烤机，再 1% 透明接入** | [部署 §2](docs/DEPLOYMENT.md#2-接入位置与部署模式) |
 | 控制面语言 | Go / 全栈 Rust | **Go（DSL 编译器保持 Rust 单一实现）** | [0004](docs/adr/0004-control-plane-and-distribution.md) |
 | 是否有对外商业化计划 | 是 / 否 | 影响 JA4+ 许可策略 | [0006](docs/adr/0006-fingerprint-licensing.md) |
-| 前置 CDN 情况 | 有 / 无 / 部分 | 影响真实 IP 与指纹采集方案 | [部署 §2.1](docs/DEPLOYMENT.md#21-前置-cdn-时的关键注意事项) |
+| 前置 CDN 情况 | 有 / 无 / 部分 | 影响真实 IP 与指纹采集方案 | [部署 §2.1](docs/DEPLOYMENT.md#21-前置多-cdn-时的关键注意事项) |
+| 存量复杂部署与遗留系统形态 | 现代裸金属 / 虚机 K8s / 老旧内核·SNAT·不可动 VIP·旧 WAF 并存 | 决定优先适配的接入模式（A/C+/E/F）与兼容基线 | [遗留适配](docs/LEGACY_ADAPTATION.md) / [ADR-0007](docs/adr/0007-legacy-deployment-adaptation.md) |

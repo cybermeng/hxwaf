@@ -1,7 +1,7 @@
 # TWAF 长期演进路线图
 
-> 状态：草案 v0.2 ｜ 更新：2026-12-05
-> 关联文档：[技术架构](TECHNICAL_ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [运维手册](OPERATIONS.md) · [技术雷达](TECH_RADAR.md)
+> 状态：草案 v0.3 ｜ 更新：2026-12-05
+> 关联文档：[技术架构](TECHNICAL_ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [遗留适配](LEGACY_ADAPTATION.md) · [运维手册](OPERATIONS.md) · [技术雷达](TECH_RADAR.md)
 
 > **核心原则**：从最小可用集起步，**先敢上生产、绝不拖垮业务 → 再能精准拦截 → 再压低误报与提效 → 最后进化为智能化全栈 WAAP**。
 > 每个版本必须具备：**核心范围、非目标、生产验证方式、量化验收门禁、回滚方案**。所有性能指标以[基准测试 Profile](TECHNICAL_ARCHITECTURE.md#14-性能基准规范) 为口径。
@@ -69,26 +69,26 @@ flowchart LR
 ### v0.1 — 透明高性能代理底座
 
 - **核心范围**：
-  - Pingora L7 反向代理：H1.1/H2/WebSocket/gRPC 透传、TLS 终止（BoringSSL，启用 `X25519MLKEM768`）、SNI 选证、上游健康检查、共享连接池。
-  - **客户端真实 IP 信任链**（PROXY v2 / 受信 CIDR 的 XFF）、请求 ID 注入、W3C Trace 透传。
-  - **协议防护基线**：Header/Body/连接数限额、慢速连接超时、HTTP/2 Rapid Reset / CONTINUATION Flood / MadeYouReset 防护、请求走私歧义报文拒绝。
-  - 全局 Fail-Open 开关与阶段预算框架；本地配置 LKG；`/livez` `/readyz`。
-  - 指标（Prometheus）+ 异步结构化日志 → Vector → ClickHouse（最小观测链路）。
-  - Pingora 优雅升级（FD 接管）。
+  - Pingora L7 反向代理：H1.0/H1.1/H2/WebSocket/gRPC 透传、SSE/大上传零缓冲流式转发、Sticky Session（按需）、TLS 终止（BoringSSL，支持按域开关 `X25519MLKEM768` 与 TLS 1.2 回退、非 SNI 默认证书）、SNI 选证、上游健康检查、共享连接池。
+  - **客户端真实 IP 信任链**（PROXY v1/v2、TOA、按 CDN/网关 CIDR 右起剥离 XFF）、请求 ID 注入、W3C Trace 透传。
+  - **协议防护基线与遗留兼容**：Header/Body/连接数限额、慢速连接超时、HTTP/2 Rapid Reset / CONTINUATION Flood / MadeYouReset 防护、防走私硬底线 + `Strict/Balanced/Legacy-Compat` 三级兼容画像。
+  - 4 级运行环境自动探测（`Full/VM/K8s/Legacy`）、全局 Fail-Open 开关与阶段预算框架；本地配置与加密密钥 LKG；`/livez` `/readyz`（防雪崩红线）。
+  - 指标（Prometheus）+ 异步结构化日志 → Vector → ClickHouse（或直写现有 Syslog/ES）。
+  - Pingora 优雅升级（FD 接管 + systemd 托管 + H2 `GOAWAY` 分级排空）。
 - **非目标**：任何安全规则；HTTP/3；控制面。
 - **生产验证**：先模式 C 镜像流量 7×24 烤机；再 1% 非核心域名透明接入（模式 A）。
 - **验收门禁**：
-  - Profile A/B 吞吐 ≥ 同硬件 Nginx 基线的 100%，新增 P99 ≤ 0.5ms；
+  - Profile A / B-0（无规则基准）吞吐 ≥ 同硬件 Nginx 基线的 100%，新增 P99 ≤ 0.5ms；
   - 7×24 无崩溃、无内存增长趋势；优雅升级与节点摘除零请求失败；
-  - H2 攻击模拟（Profile E）下节点保持可用。
+  - H2 攻击模拟（Profile E）下节点保持可用；L4 健康检查在单上游故障或高压下不发生误摘除雪崩。
 - **回滚**：DNS/LB 权重切回原链路（原链路保温）。
 
 ### v0.2 — 基础准入、策略分发与 Shadow 模式
 
 - **核心范围**：
-  - DSL 最小集（IP/CIDR、Host、URI、Method、Header），字段目录 v1；动作 `allow/log/block`，**Shadow 模式**与按请求哈希灰度。
-  - **策略包协议 v1**（不可变、签名、单调版本），以 **GitOps** 生成：Git → CI 编译/签名 → 对象存储 → 数据面拉取 → 验签 → 自检 → `ArcSwap` 切换 → LKG（见 [ADR-0004](adr/0004-control-plane-and-distribution.md)）。
-  - 紧急名单通道（独立小文件，高频轮询）；`twafctl` 首版（status / killswitch）。
+  - DSL 最小集（IP/CIDR、Host、URI、Method、Header），支持 **`Host + Path Prefix + Method`** 粒度绑定（适配巨型单体域名），字段目录 v1；动作 `allow/log/block`，**Shadow 模式**与按请求哈希灰度。
+  - **策略包协议 v1**（平台无关、不可变、签名、单调版本），以 **GitOps** 生成：Git → CI 编译/签名 → 对象存储（内网可用静态 HTTP/本地目录替代）→ 数据面拉取 → 验签 → 自检 → `ArcSwap` 切换 → LKG（见 [ADR-0004](adr/0004-control-plane-and-distribution.md)）。
+  - 紧急名单通道（独立小文件，高频轮询）；`twafctl` 首版（status / killswitch）；可选过渡模式 **C+（镜像+联动封禁）**、**E（存量网关外置鉴权）** 与 **F（L4 SNI 直通）**。
 - **非目标**：图形化控制面；多租户。
 - **生产验证**：1~2 个真实业务 48 小时 Shadow 核对；演练"紧急封禁 IP"与"全局 Fail-Open"。
 - **验收门禁**：单节点切换 ≤ 1s 且零连接重置；策略包全网收敛 P99 ≤ 60s，紧急名单 ≤ 30s；单次基础规则评估新增 ≤ 50µs；坏包（签名错误/语法错误）被 100% 拒绝。
@@ -97,8 +97,8 @@ flowchart LR
 ### v0.3 — CC 限流与无回溯基础特征防护
 
 - **核心范围**：
-  - GCRA 多维限流 + 有界键空间；L4 一致性哈希亲和 + 节点配额分摊（全局语义方案 A/B）。
-  - Vectorscan + `regex-automata` 预过滤/确认引擎；首批高置信度托管规则（扫描器、敏感路径、基础 SQLi/XSS/RCE）。
+  - GCRA 多维限流 + 有界键空间；L4 一致性哈希亲和 + 节点配额分摊（无亲和传统 L4 自动降级为方案 B）。
+  - Vectorscan（按平台独立分发工件）+ `regex-automata`（老旧 `x86-64-v2` 自动降级纯 Rust）预过滤/确认引擎；首批高置信度托管规则（扫描器、敏感路径、基础 SQLi/XSS/RCE）。
   - **规则单测框架 + 离线回放回归**（发布前门禁）；过载分级 L0~L3。
 - **非目标**：语义检测；集中计数服务。
 - **生产验证**：规则全量 Shadow 评估误报 → 极低误报规则组切 `enforce`；非高峰 CC 压测演练。
@@ -112,12 +112,12 @@ flowchart LR
 ### v0.4 — 语义检测与完整 OWASP 防护
 
 - **核心范围**：
-  - 规范化管道（递归解码、JSON/Form/Multipart/XML 有界解析）与 **后端解析画像**。
+  - 规范化管道（递归解码、GBK/GB18030 按需转码、JSON/Form/Multipart/XML 有界解析）与 **后端 HPP 解析画像**（`nginx-go`/`tomcat-spring`/`iis-asp`/`php-apache`）。
   - SQLi/XSS/命令注入语义检测器；异常评分 + Paranoia Level（PL1~PL4）；信号—决策解耦。
-  - 字段/路由级豁免；Body 截断与预算降级；**OWASP CRS v4 子集转译工具**（复用社区规则，转译为线性时间 DSL）。
+  - 字段/路由级豁免；Body 截断与预算降级；**OWASP CRS v4 子集转译工具**与 **`twaf-migrate` 存量规则迁移工具**（ModSecurity SecLang / Nginx Lua / 商业 WAF 导出规则转译 + 回放等价性比对）。
   - HTTP 解析差分测试接入 CI。
 - **生产验证**：回放平台对比 v0.3/v0.4 检出与误报；核心业务 `PL1 Shadow → 豁免调优 → enforce`。
-- **验收门禁**：基准攻防集（如 GoTestWAF）检出率显著提升，同时生产误报率较 v0.3 纯特征方案下降 ≥ 50%；Profile B 新增 P99 ≤ 2ms。
+- **验收门禁**：基准攻防集（如 GoTestWAF）检出率显著提升，同时生产误报率较 v0.3 纯特征方案下降 ≥ 50%；Profile B（不含响应体检测）新增 P99 ≤ 2ms（含响应体检测 ≤ 3ms）。
 - **回滚**：检测器级开关 / PL 回退。
 
 ### v0.5 — 控制面、安全观测与标准化发布
@@ -138,9 +138,9 @@ flowchart LR
 ### v0.6 — eBPF/XDP 内核卸载与 HTTP/3 接入
 
 - **核心范围**：
-  - Aya 实现的 XDP 阻断 Map、L4 速率限制、SYN 防护；用户态热点自动下沉（带 TTL）。
+  - Aya 实现的 XDP 阻断 Map、L4 速率限制、SYN 防护（强制内置 **Never-Drop 基础设施白名单** 与 IPIP/GRE/VLAN 隧道解封装）；用户态热点自动下沉（带 TTL，SNAT 场景自动禁用源 IP 级 XDP 封禁）。
   - `TCP_SAVE_SYN`/eBPF 采集 TCP 特征（为 JA4T 准备）。
-  - **QUIC Frontend**（quiche）提供 HTTP/3，共享检测流水线（见 [ADR-0002](adr/0002-tls-and-http3.md)）。
+  - **QUIC Frontend**（quiche）提供 HTTP/3，通过**已认证 UDS 元数据信封**传递真实 IP/SNI/QUIC JA4，共享证书与 Ticket 缓存，L4 UDP/443 对接 QUIC-LB CID 路由（见 [ADR-0002](adr/0002-tls-and-http3.md)）。
 - **前置条件**：节点内核 ≥ 6.1、网卡支持原生 XDP；明确与现有高防/清洗设备的分工。
 - **生产验证**：XDP 先 `PASS + 计数` 核对，再 `DROP`；HTTP/3 先对金丝雀 Cell 通过 `Alt-Svc` 开放。
 - **验收门禁**：原生 XDP 单核丢包 ≥ 500 万 PPS（视网卡驱动）；攻击期间正常请求 P99 无显著波动；HTTP/3 新增 P99 ≤ 1ms。
@@ -150,7 +150,7 @@ flowchart LR
 
 - **核心范围**：
   - JA4（默认）+ JA4H/JA4T（`ja4plus` feature，**仅内部使用**，见 [ADR-0006](adr/0006-fingerprint-licensing.md)）；按指纹聚合限流；跨层一致性检测。
-  - 挑战平台：无感 JS PoW、交互式验证、Tarpit、蜜罐数据。
+  - 挑战平台（**客户端类型感知**）：浏览器端无感 JS PoW / 交互式验证，API/gRPC/App 端返回结构化 JSON 429·403 / gRPC 状态码 / Tarpit / 蜜罐数据。
   - **Web Bot Auth（RFC 9421）验证**：识别可信爬虫与 AI Agent，支持"已验证 ≠ 已授权"的策略配置；AI 爬虫访问策略。
 - **注意**：前置 CDN 终止 TLS 的域名需 CDN 透传指纹（见[部署架构 §2.1](DEPLOYMENT.md#21-前置-cdn-时的关键注意事项)）。
 - **生产验证**：登录、领券、搜索等高价值接口先观测，量化自动化流量；高置信度伪造指纹先开无感挑战，监控转化率。

@@ -10,5 +10,6 @@
 | [ADR-0004](0004-control-plane-and-distribution.md) | 控制面采用 Go，策略以签名不可变包拉取分发 | 提议（待确认） |
 | [ADR-0005](0005-failure-policy.md) | 分级 Fail-Open/Fail-Closed 与过载保护策略 | 提议 |
 | [ADR-0006](0006-fingerprint-licensing.md) | JA4+ 指纹的许可边界 | 提议 |
+| [ADR-0007](0007-legacy-deployment-adaptation.md) | 遗留与复杂部署环境的自适应降级与兼容策略 | 提议 |
 
 **状态流转**：提议 → 已接受 → （已废弃 / 被 ADR-XXXX 取代）。

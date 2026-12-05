@@ -1,7 +1,7 @@
 # TWAF 运维手册（SRE & 安全运营）
 
-> 状态：草案 v0.2 ｜ 更新：2026-12-05
-> 关联文档：[技术架构](TECHNICAL_ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md)
+> 状态：草案 v0.3 ｜ 更新：2026-12-05
+> 关联文档：[技术架构](TECHNICAL_ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [遗留适配](LEGACY_ADAPTATION.md)
 
 ---
 
@@ -14,7 +14,7 @@
 | **误报率** | 经确认的误拦截 ÷ 拦截总数（抽样复核 + 用户申诉） | ≤ 0.1%（拦截口径）；正常用户误伤 ≤ 0.001% |
 | **策略收敛时间** | 发布到 99% 节点生效 | 紧急名单 ≤ 10s；策略包按波次 ≤ 15min |
 | **LKG 新鲜度** | 节点当前策略版本落后目标版本的时长 | ≤ 5min（超出告警） |
-| **事件完整性** | 安全事件端到端送达率 | ≥ 99.9% |
+| **事件完整性** | 聚合安全计数与常态安全事件端到端送达率（洪峰期明细载荷按单规则/租户限速采样） | ≥ 99.9% |
 
 **错误预算策略**：30 天预算消耗 > 50% 时冻结非紧急功能发布；> 100% 时仅允许稳定性修复。
 
@@ -29,6 +29,8 @@ twaf_requests_total{cell, tenant_tier, action}         # action: pass|block|chal
 twaf_phase_duration_seconds_bucket{phase}               # P0~P7 阶段耗时
 twaf_rule_hits_total{ruleset, rule_group}               # 不以 rule_id 为标签；规则级明细走事件流
 twaf_overload_level{cell}                               # 0~3
+twaf_runtime_profile{profile}                           # Full|VM|K8s|Legacy
+twaf_feature_degraded{feature, reason}                  # 降级/禁用的特性（XDP/Vectorscan/PQ 等）
 twaf_bundle_version{cell}  /  twaf_bundle_age_seconds
 twaf_bundle_reject_total{reason}
 twaf_ratelimit_keys{limiter}  /  twaf_ratelimit_evictions_total
@@ -50,7 +52,7 @@ twaf_tls_handshakes_total{version, group}               # group 观察 PQ 混合
 | **L2 访问日志** | 请求元数据、耗时、状态码 | 1%~10% 动态采样；错误与慢请求 100% | 热 7 天 / 冷 ≥ 180 天 |
 | **L3 全量抓取** | 指定租户/路由的完整请求（脱敏） | 按需开启，强制 TTL ≤ 24h | ≤ 7 天 |
 
-所有日志在节点侧完成脱敏（Cookie、Authorization、Token、手机号、身份证号、银行卡号）。
+所有日志在节点侧完成脱敏（Cookie、Authorization、Token、手机号、身份证号、银行卡号）。在未部署 Kafka/ClickHouse 的遗留或隔离机房，Vector 支持直写企业现有 Syslog、Elasticsearch、Splunk、Loki 或本地轮转文件。
 
 ---
 
@@ -99,6 +101,8 @@ twaf_tls_handshakes_total{version, group}               # group 观察 PQ 混合
 | **上游大面积故障** | 确认熔断生效 → 通知业务 → 避免 WAF 层重试放大 |
 | **日志链路积压** | 降低 L2 采样率 → 确认 L1 溢出队列容量 |
 | **疑似 0day / 绕过** | 抓取样本 → 编写虚拟补丁 → 回放验证 → 紧急通道灰度 → 复盘纳入托管规则 |
+| **遗留协议兼容故障** | 按 Request-ID 核对拦截原因为协议严格校验或字符集异常 → 对最小路由范围开启 `Legacy-Compat` / `BackendProfile` / GBK 解码并打标观测 |
+| **XDP 误封基础设施** | 立即校验并补齐 Never-Drop Allowlist（CDN/LB/SNAT 网段），必要时热卸载 XDP 退化为纯用户态防护 |
 
 每个 Runbook 在 `docs/runbooks/` 下独立成文（随 v0.1 起逐步补齐），并在 Game Day 中演练验证。
 
@@ -117,7 +121,7 @@ twaf_tls_handshakes_total{version, group}               # group 观察 PQ 混合
 
 ```mermaid
 flowchart LR
-    A["用户看到拦截页（含 Request-ID）"] --> B["客服 / 业务提交申诉"]
+    A["用户/调用方看到拦截响应（HTML 含 Request-ID / API JSON 含 request_id）"] --> B["客服 / 业务提交申诉"]
     B --> C["按 Request-ID 检索事件与证据"]
     C --> D{"是否误报"}
     D -->|"是"| E["生成带 TTL 的临时豁免（快速通道）"]

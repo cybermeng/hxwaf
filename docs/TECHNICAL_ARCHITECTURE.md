@@ -1,7 +1,7 @@
 # TWAF 技术架构设计
 
-> 状态：草案 v0.2 ｜ 更新：2026-12-05 ｜ 适用版本：M0 ~ v1.0
-> 关联文档：[总体架构](ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [运维手册](OPERATIONS.md) · [路线图](ROADMAP.md) · [ADR](adr/README.md) · [技术雷达](TECH_RADAR.md)
+> 状态：草案 v0.3 ｜ 更新：2026-12-05 ｜ 适用版本：M0 ~ v1.0
+> 关联文档：[总体架构](ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [遗留适配](LEGACY_ADAPTATION.md) · [运维手册](OPERATIONS.md) · [路线图](ROADMAP.md) · [ADR](adr/README.md) · [技术雷达](TECH_RADAR.md)
 
 ---
 
@@ -44,19 +44,19 @@ flowchart LR
 
 | 组件 | 职责 | 关键技术 |
 | :--- | :--- | :--- |
-| **Listener & L4 Guard** | 端口监听、`SO_REUSEPORT`、连接数/新建速率限制、PROXY Protocol v2 解析 | Pingora Listener、`TCP_SAVE_SYN`（JA4T） |
-| **TLS Terminator** | SNI 选证、会话恢复、PQ 混合密钥交换、ClientHello 采集 | **BoringSSL**（`X25519MLKEM768`）、证书按需加载 |
-| **QUIC Frontend**（v0.6+） | HTTP/3 终止后以 H2/UDS 转交主代理 | 独立进程，基于 `quiche`（Pingora 开源版暂无下游 H3，见 [ADR-0002](adr/0002-tls-and-http3.md)） |
-| **HTTP Codec** | H1/H2/WebSocket/gRPC 编解码与协议合规校验 | Pingora |
-| **Request Context** | 客户端真实 IP 解析、请求 ID、租户/路由识别、字段目录（Field Catalog） | 零拷贝视图 + 惰性求值字段 |
-| **Normalizer** | 递归解码、内容类型解析（JSON/Form/Multipart/XML）、后端解析画像 | 有界流式解析器 |
+| **Listener & L4 Guard** | 端口监听、`SO_REUSEPORT`、连接数/新建速率限制、PROXY v1/v2 与 TOA 解析、L4 SNI 透明直通 | Pingora Listener、`TCP_SAVE_SYN`（JA4T） |
+| **TLS Terminator** | SNI 选证（含非 SNI 默认证书）、会话恢复、PQ 混合密钥交换（可按域名开关）、TLS 1.2 回退、mTLS、ClientHello 采集 | **BoringSSL**（`X25519MLKEM768`）、证书按需加载 |
+| **QUIC Frontend**（v0.6+） | HTTP/3 终止，通过**已认证 UDS 元数据信封**（Client IP/SNI/QUIC JA4/mTLS）转交主代理，共享证书与 Ticket 缓存 | 独立进程，基于 `quiche`（Pingora 开源版暂无下游 H3，见 [ADR-0002](adr/0002-tls-and-http3.md)） |
+| **HTTP Codec** | H1.0/H1.1/H2/WebSocket/gRPC 编解码、SSE 零缓冲直通与分级协议兼容校验 | Pingora |
+| **Request Context** | 按受信 CIDR 剥离真实 IP、请求 ID、`Host+Path+Method` 租户/路由识别、字段目录（Field Catalog） | 零拷贝视图 + 惰性求值字段 |
+| **Normalizer** | 递归解码（含 GBK/GB18030 按需转码）、内容类型解析（JSON/Form/Multipart/XML）、后端 HPP 解析画像 | 有界流式解析器 |
 | **Pipeline Engine** | 分阶段执行、预算控制、信号汇总与决策 | 见 [§5](#5-请求处理流水线) |
-| **Rule Engine** | DSL 编译产物（IR）执行、预过滤 + 确认式匹配、异常评分 | 见 [§6](#6-规则引擎设计) |
-| **Matchers** | 多模式匹配 | **Vectorscan**、Aho-Corasick（`daachorse`/`aho-corasick`）、`regex-automata` |
+| **Rule Engine** | DSL 编译产物（IR）执行、预过滤 + 确认式匹配、异常评分与豁免 | 见 [§6](#6-规则引擎设计) |
+| **Matchers** | 多模式匹配（老旧 `x86-64-v2` CPU 自动回退纯 Rust 实现） | **Vectorscan**、Aho-Corasick（`daachorse`/`aho-corasick`）、`regex-automata` |
 | **Detectors** | SQLi/XSS/RCE 语义检测、协议异常、Bot 指纹、API Schema 校验 | 统一 `Detector` trait，输出 Signal |
-| **Rate Limiter** | 多维限流 | GCRA + 有界并发缓存（`moka`/分片哈希） |
-| **Action Executor** | Block / Challenge / Redirect / Tarpit / Header 注入 / 日志 | 可扩展动作注册表 |
-| **Upstream Manager** | 共享连接池、健康检查、熔断、仅幂等重试 | Pingora upstream |
+| **Rate Limiter** | 多维限流（含无亲和 L4 降级模式） | GCRA + 有界并发缓存（`moka`/分片哈希） |
+| **Action Executor** | 客户端类型感知处置（浏览器 JS 挑战 / API JSON 429·403 / gRPC 状态码 / Tarpit / Header 注入） | 可扩展动作注册表 |
+| **Upstream Manager** | 共享连接池、Sticky Session（可选）、健康检查、熔断、仅幂等重试 | Pingora upstream |
 | **Config Agent** | 拉取→验签→兼容性检查→后台编译→自检→原子切换→LKG 持久化 | `ArcSwap`、Ed25519/Sigstore |
 | **Telemetry** | 指标、安全事件、采样访问日志、Trace | Prometheus、OTel、无锁 RingBuffer |
 | **Admin API** | 本地 UDS 管理接口（Kill Switch、状态、Dump） | 仅本机 + 鉴权 |
@@ -129,8 +129,8 @@ twaf/
 | **P2 Request Headers** | 真实 IP、请求 ID、协议合规（防走私）、JA4H、名单、限流、Header 规则 | ≤ 100µs | 按路由策略 Fail-Open/Closed |
 | **P3 Request Body** | 流式/有界缓冲、内容解析、语义检测、评分 | ≤ 2ms，≤ 128KB（可配） | 截断后放行并打标 `body_truncated` |
 | **P4 Decision** | 汇总 Signals → 终结性动作 | ≤ 10µs | — |
-| **P5 Upstream** | 连接复用、超时、熔断、仅幂等重试 | 业务超时 | 快速 502/503 |
-| **P6 Response**（可选） | 响应头加固、敏感数据外泄检测（按路由开启） | ≤ 1ms | 放行 |
+| **P5 Upstream** | 连接复用、超时、熔断、仅幂等重试、SSE/大上传零缓冲透传 | 业务超时 | 快速 502/503 |
+| **P6 Response**（可选） | 响应头加固、敏感数据外泄检测（仅对非流式且声明为文本/JSON 的响应按路由开启） | ≤ 1ms | 放行 |
 | **P7 Logging** | 事件/指标/采样日志异步写入 | 非阻塞 | 队列满 → 丢弃采样日志、保留计数 |
 
 ### 5.2 时序
@@ -171,6 +171,12 @@ Decision = Policy(signals, tenant_mode, route_profile, paranoia_level)
 ```
 
 **收益**：新增检测器（包括 ML 模型）无需改动决策逻辑；同一信号可在不同租户映射为不同动作；Shadow 模式只是"决策不执行"。
+
+**客户端类型感知处置**：`Action Executor` 依据路由画像与 `Accept`/`Content-Type` 自动选择响应形式，避免向非浏览器客户端返回 HTML 挑战页面造成业务中断：
+- 浏览器页面请求 → HTML 403 / 无感 JS PoW / 交互式验证页（附 `Request-ID`）；
+- JSON/REST API → 结构化 JSON（`403`/`429`，携带 `Retry-After` 与 `request_id`）；
+- gRPC / App SDK → 对应 `grpc-status`（如 `PERMISSION_DENIED` / `RESOURCE_EXHAUSTED`）或 SDK 约定错误头；
+- WebSocket 握手 → HTTP 握手阶段拒绝（`403`/`429`）。
 
 ---
 
@@ -215,10 +221,10 @@ tests:
 ### 6.3 执行顺序
 
 ```text
-紧急规则 → 全局白名单 → 黑名单/动态名单 → 限流 → 托管规则集（评分）→ 租户自定义规则 → 评分阈值决策
+紧急规则 → 全局/租户白名单 → 黑名单/动态名单 → 限流 → 租户前置规则 → 托管规则集（应用字段/路由豁免后评分）→ 租户自定义规则 → 评分阈值决策
 ```
 
-终结性动作（`block`/`allow`/`challenge`）短路后续阶段；非终结动作（`score`/`log`/`tag`）累计。
+终结性动作（`block`/`allow`/`challenge`）短路后续阶段；非终结动作（`score`/`log`/`tag`）累计；字段/路由级豁免在托管规则集求值与评分前精确生效。
 
 ### 6.4 编译流水线：预过滤 + 确认
 
@@ -228,11 +234,10 @@ flowchart LR
     LINT --> COST["复杂度评估"]
     COST --> TEST["规则单测（正/负样本）"]
     TEST --> REPLAY["流量回放回归"]
-    REPLAY --> IR["生成 IR"]
+    REPLAY --> IR["生成平台无关 IR"]
     IR --> EXTRACT["按字段抽取字面量/正则"]
-    EXTRACT --> DB["每字段一个 Vectorscan 多模式库"]
-    IR --> BUNDLE["签名策略包"]
-    DB --> BUNDLE
+    EXTRACT --> BUNDLE["签名策略包（IR + 模式源码）"]
+    EXTRACT --> DB["按目标平台预编译 Vectorscan 工件"]
 ```
 
 运行时：
@@ -240,10 +245,11 @@ flowchart LR
 2. 仅对候选规则执行完整表达式求值（确认阶段）；
 3. 无字面量可抽取的规则进入"兜底集"，并在编译期限制其数量与成本。
 
-**Vectorscan 编译策略**：
-- 数据库与 CPU 指令集相关。控制面按目标平台（x86-64-v3 / x86-64-v4 / aarch64）预编译并序列化；数据面校验平台匹配后直接反序列化。
-- 平台不匹配或反序列化失败时，数据面在**后台线程**本地编译，期间继续使用旧版本；编译结果按 `hash(bundle)+cpu_features` 缓存在本地磁盘。
-- Vectorscan 通过 FFI 隔离在 `twaf-match` crate，`scratch` 空间按线程分配；同时保留纯 Rust 的 `regex-automata` 后端作为降级与差分测试对照。
+**策略包与 Vectorscan 工件分离策略**（见 [ADR-0003](adr/0003-pattern-matching-engine.md)）：
+- 签名策略包本身**平台无关**（仅包含 IR 与模式源码），避免多架构二进制库膨胀策略包体积及耦合 Vectorscan ABI 升级。
+- 控制面按 `(bundle_hash, vectorscan_abi, cpu_target)`（`x86-64-v3` / `x86-64-v4` / `aarch64`）另行发布预编译 Vectorscan 工件；数据面校验平台与签名后直接反序列化。
+- 平台不匹配或缺失预编译工件时，数据面在**后台线程**本地编译并缓存至本地磁盘，编译期间继续使用旧版本；不支持 AVX2 的老旧 `x86-64-v2` 硬件自动降级为纯 Rust 后端（`regex-automata` + Aho-Corasick）。
+- Vectorscan 通过 FFI 隔离在 `twaf-match` crate，`scratch` 空间按线程分配；纯 Rust 后端同时用于差分测试对照。
 
 ### 6.5 执行限额
 
@@ -259,9 +265,9 @@ flowchart LR
 
 ## 7. 规范化与解析一致性
 
-- **递归解码**：URL（含 `%u`）、HTML 实体、Unicode 归一化（NFKC 可选）、Base64（按字段启用）、大小写与空白折叠。
-- **协议合规（防 HTTP 走私）**：拒绝重复 `Content-Length`、`CL`+`TE` 共存、非法 chunk、`obs-fold`、冒号前空白、非法方法与控制字符；H2→H1 转换时校验伪头部与禁止的连接级头。
-- **后端解析画像（Backend Profile）**：不同后端（Nginx、Tomcat/Spring、Node、Go）对路径、矩阵参数（`;jsessionid`）、`%2F`、重复参数的解析存在差异。路由可绑定后端画像，WAF 按后端语义进行规范化，从根源上消除"解析差异型绕过"。
+- **分级 HTTP 兼容画像（`Strict` / `Balanced` / `Legacy-Compat`）**：所有模式均强制执行防走私硬底线（拒绝值冲突的重复 `Content-Length`、`CL`+`TE` 共存、非法 chunk、CRLF 注入、NUL 字节）；针对遗留业务（下划线头名、HTTP/1.0 无 `Host`、`GET` 带 Body、GBK/GB18030 编码）按路由最小范围开启兼容开关并显式打标（详见[遗留适配 §5](LEGACY_ADAPTATION.md#5-遗留协议字符集与老旧业务兼容)）。
+- **递归解码**：URL（含 `%u`）、HTML 实体、Unicode 归一化（NFKC 可选）、Base64（按字段启用）、GBK/GB18030 按画像转 UTF-8、大小写与空白折叠。
+- **后端解析画像（Backend Profile）**：不同后端（Nginx/Go、Tomcat/Spring、IIS/ASP、PHP/Apache、Node）对路径、矩阵参数（`;jsessionid`）、反斜杠 `\`、`%2F` 及 **HTTP 参数污染（HPP）**（取首值/末值/逗号拼接）的解析存在差异。路由可绑定后端画像，WAF 按后端语义规范化后再检测，从根源消除"解析差异型绕过"。
 - **内容类型**：以实际内容嗅探与声明类型交叉校验，声明与实际不一致本身即为一个 Signal。
 
 ---
@@ -274,13 +280,13 @@ flowchart LR
 
 | 方案 | 机制 | 适用 | 版本 |
 | :--- | :--- | :--- | :--- |
-| A. 一致性哈希亲和 | L4 层按源 IP 一致性哈希（Maglev），同一客户端固定落到同一节点，本地计数即全局计数 | IP 维度 CC | v0.3 |
-| B. 配额分摊 | 节点配额 = 全局配额 ÷ 健康节点数，随节点数变化自动重算 | 路由级总量保护 | v0.3 |
+| A. 一致性哈希亲和 | L4 层按源 IP 一致性哈希（Maglev），同一客户端固定落到同一节点，本地计数即全局计数（仅直连/DSR/隧道或支持哈希的 LB 可用） | IP 维度 CC | v0.3 |
+| B. 配额分摊 | 节点配额 = 全局配额 ÷ 健康节点数，随节点数变化自动重算（**老旧 RR/LeastConn L4 或 SNAT 无亲和时自动降级至此方案**） | 路由级总量保护 / 传统 L4 兼容 | v0.3 |
 | C. 异步聚合 | 节点周期上报计数至集中计数服务，回写超限键为短期名单（最终一致） | 账号级登录爆破、低速撞库 | v0.5 |
 
 > 热路径**禁止同步访问 Redis 等外部存储**。外部计数服务不可用时退化为方案 A/B。
 
-- **热点下沉**：用户态识别出的高频恶意键（IP）上报 eBPF Agent，写入 XDP 阻断 Map（v0.6）。
+- **热点下沉**：用户态识别出的高频恶意键（IP）上报 eBPF Agent，写入 XDP 阻断 Map（v0.6），**写入前必须经过基础设施 Never-Drop 白名单校验**（见[遗留适配 §2.1](LEGACY_ADAPTATION.md#21-ebpfxdp-基础设施防误杀红线never-drop-allowlist)）。
 
 ---
 
@@ -291,7 +297,7 @@ flowchart LR
 | 通道 | 内容 | 变更频率 | 下发方式 | 收敛目标 |
 | :--- | :--- | :--- | :--- | :--- |
 | **静态配置** | 监听、上游、证书引用、全局限额 | 低 | 随二进制/部署系统发布 | 分波次 |
-| **策略包** | 规则集、豁免、Vectorscan 库、路由画像 | 中（日级） | 对象存储拉取 + gRPC 通知 | 分波次 ≤ 15min |
+| **策略包** | 规则集、豁免、IR、路由画像（平台无关） | 中（日级） | 对象存储拉取 + gRPC 通知（隔离内网可退化为本地 HTTP/文件仓库） | 分波次 ≤ 15min |
 | **动态名单** | IP/指纹/账号封禁与放行、短 TTL | 高（秒级） | 增量流（Delta）+ 周期全量快照 | P99 ≤ 10s |
 
 ### 9.2 策略包生命周期
@@ -319,9 +325,9 @@ stateDiagram-v2
 
 ### 9.3 证书与私钥
 
-- 私钥存于 KMS/Vault，以节点身份（mTLS/SPIFFE）获取并仅驻留内存，不落盘明文。
-- 证书按 SNI 惰性加载 + LRU 缓存，支持数万张证书；OCSP Stapling 后台刷新。
-- TLS Session Ticket 密钥由控制面集中轮换，同一 Cell 共享，确保跨节点会话恢复。
+- 私钥存于 KMS/Vault，以节点身份（mTLS/SPIFFE）获取；为兼容"**KMS/控制面不可达时节点重启依赖 LKG 恢复**"，节点可在本地保存**经节点 KEK/TPM 硬件封装且带有限 TTL 的加密私钥缓存**（严禁明文落盘）；无本地缓存且 KMS 不可达时进入降级告警并支持配置静态加密文件包兜底。
+- 证书按 SNI 惰性加载 + LRU 缓存，支持数万张证书及非 SNI 默认证书；OCSP Stapling 后台刷新（隔离内网支持延长缓存与离线刷新）。
+- TLS Session Ticket 密钥由控制面集中轮换，同一 Cell（含 `twaf-proxy` 与 `twaf-quic`）共享，确保跨节点与跨协议会话恢复。
 - 远期评估 Keyless（私钥签名服务化）以缩小私钥暴露面。
 
 ---
@@ -338,7 +344,7 @@ stateDiagram-v2
 | **新 ML 模型** | 旁路评分服务，结果作为 Signal/动态名单回流 | 不进入热路径 |
 | **契约演进** | Protobuf + `buf breaking` 检查；策略包 Schema 版本化 | 数据面支持 N-1 版本 Schema |
 
-**多租户隔离**：租户由 Host/路由识别；每租户限制规则数、正则复杂度、检测 CPU 份额与日志配额，防止"吵闹邻居"。
+**多租户隔离**：租户不仅支持按 `Host` 识别，也支持按 **`Host + Path Prefix + Method`** 归属（适配多个历史业务线共用同一主域名的巨型单体场景）；每租户限制规则数、正则复杂度、检测 CPU 份额与日志配额，防止"吵闹邻居"。
 
 ---
 
@@ -384,7 +390,7 @@ stateDiagram-v2
 - **持续 Fuzz**：所有解析器（HTTP、JSON、Multipart、解码器、DSL）接入 `cargo-fuzz`，CI 中持续运行（ClusterFuzzLite 等）。
 - **差分测试**：HTTP 解析结果与主流后端（Nginx、Tomcat、Node、Go）差分比对，发现解析差异即为潜在绕过。
 - **供应链**：`cargo-deny`（许可证/来源）、`cargo-audit`（漏洞）、`cargo-vet`（审计）；生成 SBOM（CycloneDX）；SLSA L3 构建溯源；二进制与策略包均以 Sigstore/cosign 签名。
-- **通信与身份**：数据面 ↔ 控制面 mTLS（SPIFFE ID）；管理接口仅本机 UDS + 鉴权。
+- **通信与身份**：数据面 ↔ 控制面 mTLS（SPIFFE ID）；管理接口仅本机 UDS + 鉴权；公网入口强制剥离内部元数据信封头与未认证的代理标记头，防止外部伪造。
 - **最小权限**：代理进程非 root，仅 `CAP_NET_BIND_SERVICE`；eBPF Agent 独立进程，仅 `CAP_BPF`/`CAP_NET_ADMIN`。
 - **变更安全**：生产拦截类变更需双人审批（4-eyes）；审计日志不可篡改。
 - **隐私合规**：日志字段级脱敏（Cookie、Authorization、手机号、身份证号等），满足《个人信息保护法》/GDPR；安全日志留存 ≥ 6 个月（《网络安全法》第二十一条）。
@@ -413,12 +419,13 @@ stateDiagram-v2
 | Profile | 场景 | 工具 |
 | :--- | :--- | :--- |
 | **A** | HTTPS 长连接，H1.1，1KB GET，无规则 | `wrk2` / `h2load` |
-| **B** | HTTPS 长连接，H2，4KB JSON POST，托管规则集 PL1 | `h2load` / `k6` |
+| **B-0** | HTTPS 长连接，H2，4KB JSON POST，**无规则**（v0.1 透明代理基线） | `h2load` / `k6` |
+| **B** | HTTPS 长连接，H2，4KB JSON POST，托管规则集 PL1（不含响应体检测 / 含响应体检测分开统计） | `h2load` / `k6` |
 | **C** | TLS 新建握手速率（ECDSA P-256，含 `X25519MLKEM768`） | `h2load` / 自研 |
 | **D** | 攻击混合流量（10% 恶意、CC 突发 5×） | 回放工具 |
-| **E** | 大 Body（1MB 上传）与慢速连接（Slowloris） | 自研 |
+| **E** | 大 Body（1MB 上传）与慢速连接（Slowloris / H2 Rapid Reset） | 自研 |
 
-基准结果存档于 CI，任何合并若导致 Profile A/B 的 P99 回退 > 5% 或吞吐回退 > 3% 即阻断。
+基准结果存档于 CI，任何合并若导致 Profile A/B-0/B 的 P99 回退 > 5% 或吞吐回退 > 3% 即阻断；老旧 `x86-64-v2` 降级后端单独建立基线档案。
 
 ---
 

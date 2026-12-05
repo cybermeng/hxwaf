@@ -1,7 +1,7 @@
 # TWAF 技术路线与总体架构
 
-> 状态：草案 v0.2 ｜ 更新：2026-12-05
-> 本文为总览。详细设计见：[技术架构](TECHNICAL_ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [运维手册](OPERATIONS.md) · [技术雷达](TECH_RADAR.md) · [ADR](adr/README.md)
+> 状态：草案 v0.3 ｜ 更新：2026-12-05
+> 本文为总览。详细设计见：[技术架构](TECHNICAL_ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [遗留适配](LEGACY_ADAPTATION.md) · [运维手册](OPERATIONS.md) · [技术雷达](TECH_RADAR.md) · [ADR](adr/README.md)
 
 ## 1. 行业前沿技术路线对比（2025–2026）
 
@@ -26,7 +26,7 @@
 | L7 代理 | Rust + Pingora（H1/H2/WS/gRPC） | 多线程异步、共享连接池、优雅升级 |
 | HTTP/3 | 独立 QUIC Frontend（quiche） | 弥补 Pingora 开源版缺口 |
 | 规则引擎 | 强类型 DSL（参考 Wirefilter）→ IR | 低成本前置过滤，编译期类型与复杂度检查 |
-| 模式匹配 | Vectorscan + regex-automata | 单遍多模式扫描，线性时间，免疫 ReDoS |
+| 模式匹配 | Vectorscan + regex-automata | 单遍多模式扫描，线性时间，免疫 ReDoS（老旧 CPU 自动回退纯 Rust） |
 | 语义检测 | 规范化管道 + SQLi/XSS/RCE 语义检测 + 后端解析画像 | 降低误报与解析差异型绕过 |
 | Bot 治理 | JA4（+ 内部使用的 JA4H/JA4T）、Web Bot Auth、挑战平台 | 跨层一致性识别伪造客户端；识别可信 AI Agent |
 | 智能面 | 旁路流式特征 + GBDT/SLM 异步评分 | 零日变种、业务滥用，绝不阻塞热路径 |
@@ -67,3 +67,4 @@ flowchart TB
 5. **解析严格一致**：拒绝歧义报文，按后端画像规范化，持续差分测试，杜绝请求走私与解析差异绕过。
 6. **一切可观测、可回滚、可审计**：每个降级与拦截都有指标与事件；每次变更都有版本、审批与一键回滚。
 7. **许可证合规**：禁用 Intel Hyperscan ≥ 5.5；JA4+（FoxIO 许可）仅限内部使用（[ADR-0006](adr/0006-fingerprint-licensing.md)）。
+8. **遗留环境自适应与平滑兼容**：自动探测内核/CPU/网络拓扑并在 4 级画像间优雅降级，守住防走私硬底线的前提下支持渐进兼容与存量 WAF 并存迁移（[ADR-0007](adr/0007-legacy-deployment-adaptation.md)）。
