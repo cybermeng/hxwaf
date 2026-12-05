@@ -44,11 +44,11 @@ flowchart LR
 
 | 组件 | 职责 | 关键技术 |
 | :--- | :--- | :--- |
-| **Listener & L4 Guard** | 端口监听、`SO_REUSEPORT`、连接数/新建速率限制、PROXY v1/v2 与 TOA 解析、L4 SNI 透明直通 | Pingora Listener、`TCP_SAVE_SYN`（JA4T） |
-| **TLS Terminator** | SNI 选证（含非 SNI 默认证书）、会话恢复、PQ 混合密钥交换（可按域名开关）、TLS 1.2 回退、mTLS、ClientHello 采集 | **BoringSSL**（`X25519MLKEM768`）、证书按需加载 |
-| **QUIC Frontend**（v0.6+） | HTTP/3 终止，通过**已认证 UDS 元数据信封**（Client IP/SNI/QUIC JA4/mTLS）转交主代理，共享证书与 Ticket 缓存 | 独立进程，基于 `quiche`（Pingora 开源版暂无下游 H3，见 [ADR-0002](adr/0002-tls-and-http3.md)） |
+| **Listener & L4 Guard** | 端口监听、`SO_REUSEPORT`、连接数/新建速率限制、**源站隐身（Origin Cloaking，拒绝非 CDN 直打）**、PROXY v1/v2 与 TOA 解析、L4 SNI 透明直通 | Pingora Listener、`TCP_SAVE_SYN`（直连域 JA4T） |
+| **TLS Terminator** | SNI 选证（含非 SNI 默认证书）、回源 mTLS 校验、会话恢复、PQ 混合密钥交换（直连域优先，可按域开关）、TLS 1.2 回退、ClientHello 采集 | **BoringSSL**（`X25519MLKEM768`）、证书按需加载 |
+| **QUIC Frontend**（v0.6+，按需） | 针对**非 CDN 直连域名**终止 HTTP/3，通过**已认证 UDS 元数据信封**转交主代理，共享证书与 Ticket 缓存 | 独立进程，基于 `quiche`（见 [ADR-0002](adr/0002-tls-and-http3.md)、[ADR-0008](adr/0008-cdn-fronted-architecture.md)） |
 | **HTTP Codec** | H1.0/H1.1/H2/WebSocket/gRPC 编解码、SSE 零缓冲直通与分级协议兼容校验 | Pingora |
-| **Request Context** | 按受信 CIDR 剥离真实 IP、请求 ID、`Host+Path+Method` 租户/路由识别、字段目录（Field Catalog） | 零拷贝视图 + 惰性求值字段 |
+| **Request Context** | 按 CDN 回源 CIDR 右起剥离真实 IP、CDN 透传指纹头解析、请求 ID、`Host+Path+Method` 租户/路由识别、字段目录 | 零拷贝视图 + 惰性求值字段 |
 | **Normalizer** | 递归解码（含 GBK/GB18030 按需转码）、内容类型解析（JSON/Form/Multipart/XML）、后端 HPP 解析画像 | 有界流式解析器 |
 | **Pipeline Engine** | 分阶段执行、预算控制、信号汇总与决策 | 见 [§5](#5-请求处理流水线) |
 | **Rule Engine** | DSL 编译产物（IR）执行、预过滤 + 确认式匹配、异常评分与豁免 | 见 [§6](#6-规则引擎设计) |
@@ -93,15 +93,15 @@ flowchart LR
 ```text
 twaf/
 ├── crates/                      # Rust 数据面（Cargo workspace）
-│   ├── twaf-proxy/              # 主二进制（Pingora 集成、生命周期、Admin API）
+│   ├── twaf-proxy/              # 主二进制（Pingora 集成、Origin Cloaking、生命周期、Admin API）
 │   ├── twaf-core/               # 请求上下文、阶段、信号、动作、预算
-│   ├── twaf-dsl/                # 规则 DSL：解析、类型检查、编译至 IR
+│   ├── twaf-dsl/                # 规则 DSL：解析、类型检查、编译至 IR（同时供 Go 控制面调用）
 │   ├── twaf-engine/             # IR 执行器、规则集组合、异常评分、豁免
 │   ├── twaf-match/              # Vectorscan 封装（FFI 隔离）、AC、regex-automata
 │   ├── twaf-normalize/          # 解码、JSON/Form/Multipart/XML 有界解析、后端画像
 │   ├── twaf-detect/             # 语义检测器（SQLi/XSS/RCE/路径穿越）
-│   ├── twaf-ratelimit/          # GCRA、键空间管理、热点上报
-│   ├── twaf-fingerprint/        # JA4（BSD）与 JA4H/JA4T（FoxIO，feature-gated）
+│   ├── twaf-ratelimit/          # GCRA、键空间管理、热点跨节点快通广播
+│   ├── twaf-fingerprint/        # CDN 归一化 JA4H、透传/原生 JA4、直连 JA4T（内部默认启用 ja4plus）
 │   ├── twaf-config/             # 策略包 Schema、验签、兼容性、LKG
 │   ├── twaf-telemetry/          # 指标、事件、采样日志、Trace
 │   ├── twaf-ebpf/               # eBPF 用户态加载器（Aya）
@@ -282,9 +282,9 @@ flowchart LR
 
 | 方案 | 机制 | 适用 | 版本 |
 | :--- | :--- | :--- | :--- |
-| A. 一致性哈希亲和 | L4 层按源 IP 一致性哈希（Maglev），同一客户端固定落到同一节点，本地计数即全局计数（仅直连/DSR/隧道或支持哈希的 LB 可用） | IP 维度 CC | v0.3 |
-| B. 配额分摊 | 节点配额 = 全局配额 ÷ 健康节点数，随节点数变化自动重算（**老旧 RR/LeastConn L4 或 SNAT 无亲和时自动降级至此方案**） | 路由级总量保护 / 传统 L4 兼容 | v0.3 |
-| C. 异步聚合 | 节点周期上报计数至集中计数服务，回写超限键为短期名单（最终一致） | 账号级登录爆破、低速撞库 | v0.5 |
+| A. 一致性哈希亲和 | L4 层按源 IP 一致性哈希（Maglev），同一客户端固定落到同一节点（**适用于非 CDN 直连域名**；前置 CDN 时 L4 仅见 CDN 回源节点 IP，单用户请求会散列至多节点） | 直连域 IP 维度 CC | v0.3 |
+| B. 配额分摊 + 热点快通广播 | 路由总量 = 全局配额 ÷ 健康节点数；针对 **CDN 后单用户真实 IP/指纹**，采用单节点突发阈值 + 超限热点键轻量跨节点广播（Gossip/动态名单快通，秒级收敛） | **前置 CDN 主流流量 CC** / 路由总量保护 | v0.3 |
+| C. 异步流式聚合 | 节点周期上报计数至集中计数服务，回写超限键为短期名单（最终一致） | 账号级登录爆破、低慢速撞库、跨区域聚合 | v0.5 |
 
 > 热路径**禁止同步访问 Redis 等外部存储**。外部计数服务不可用时退化为方案 A/B。
 
@@ -443,7 +443,7 @@ stateDiagram-v2
 | 正则 | regex-automata | MIT/Apache-2.0 | 线性时间保证 |
 | eBPF | Aya | MIT/Apache-2.0 | CO-RE |
 | JA4（TLS） | 自研实现 | BSD-3-Clause（规范） | 可商用 |
-| JA4H / JA4T 等 | 自研实现 | **FoxIO License 1.1** | **仅限内部使用；若对外商业化需购买 OEM 授权**，见 [ADR-0006](adr/0006-fingerprint-licensing.md) |
+| JA4H / JA4T 等 | 自研实现 | **FoxIO License 1.1** | **已确认为内部自用，默认启用 `ja4plus`**（保留 feature 隔离与 FoxIO 署名，详见 [ADR-0006](adr/0006-fingerprint-licensing.md)） |
 | Wasm | Wasmtime | Apache-2.0 | — |
 | 控制面 | Go + PostgreSQL | — | — |
 | 数据管道 | Vector / Kafka / Flink / ClickHouse | MPL-2.0 / Apache-2.0 | — |

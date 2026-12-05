@@ -11,7 +11,7 @@
 
 | 技术路线 | 代表架构 | 核心优势 | 核心短板 | 评估 |
 | :--- | :--- | :--- | :--- | :--- |
-| **A：Rust 原生代理（推荐）** | Pingora + 强类型 DSL + Vectorscan + 自研语义引擎 | 内存安全、无 GC 抖动；多线程异步 + 全局共享连接池；Cloudflare 公开报告迁移后 CPU/内存显著下降、连接复用率显著提升 | 需 Rust 工程能力；开源版 **无下游 HTTP/3**，需独立 QUIC 前端 | 全新自研、高 QPS、对 P99 与单机成本敏感 |
+| **A：Rust 原生代理（已选定）** | Pingora + 强类型 DSL + Vectorscan + 自研语义引擎 | 内存安全、无 GC 抖动；多线程异步 + 全局共享连接池；Cloudflare 公开报告迁移后 CPU/内存显著下降、连接复用率显著提升 | 需 Rust 工程能力；开源版 **无下游 HTTP/3**，直连域需独立 QUIC 前端 | **本项目确认采用（[ADR-0001](adr/0001-data-plane-rust-pingora.md)）** |
 | **B：Envoy 扩展** | Envoy + Proxy-Wasm + OWASP Coraza | 融入 K8s/Service Mesh；Wasm 热更新；复用 CRS v4 | Wasm ABI 数据拷贝与 Go GC 在高 QPS/大 Body 场景开销明显 | 已有 Envoy/Istio 底座 |
 | **C：Nginx / OpenResty** | OpenResty + LuaJIT / ModSecurity | 资料丰富、上手快 | 多进程连接池隔离、Worker 负载不均、内存安全隐患、PCRE 回溯 ReDoS | 不推荐作为新架构起点 |
 
@@ -21,24 +21,25 @@
 
 | 层次 | 选型 | 作用 |
 | :--- | :--- | :--- |
-| L3/L4 内核层 | eBPF / XDP（Aya） | 网卡驱动层丢弃恶意源与 L4 洪水，保护用户态 |
-| TLS | BoringSSL + `X25519MLKEM768` | 后量子混合密钥交换；获取 ClientHello 计算 JA4 |
-| L7 代理 | Rust + Pingora（H1/H2/WS/gRPC） | 多线程异步、共享连接池、优雅升级 |
-| HTTP/3 | 独立 QUIC Frontend（quiche） | 弥补 Pingora 开源版缺口 |
+| L3/L4 内核层 | eBPF / XDP（Aya） | 网卡驱动层丢弃绕过 CDN 直打源站的洪水与恶意源，保护用户态 |
+| TLS | BoringSSL + `X25519MLKEM768` | 回源与直连 TLS 终止；直连域启用后量子混合密钥交换并直采 JA4 |
+| L7 代理 | Rust + Pingora（H1/H2/WS/gRPC） | 多线程异步、共享连接池、优雅升级、源站隐身（Origin Cloaking） |
+| HTTP/3 | 独立 QUIC Frontend（quiche） | 针对非 CDN 直连域名按需开启（主流 CDN 域名由 CDN 边缘承载 H3） |
 | 规则引擎 | 强类型 DSL（参考 Wirefilter）→ IR | 低成本前置过滤，编译期类型与复杂度检查 |
 | 模式匹配 | Vectorscan + regex-automata | 单遍多模式扫描，线性时间，免疫 ReDoS（老旧 CPU 自动回退纯 Rust） |
 | 语义检测 | 规范化管道 + SQLi/XSS/RCE 语义检测 + 后端解析画像 | 降低误报与解析差异型绕过 |
-| Bot 治理 | JA4（+ 内部使用的 JA4H/JA4T）、Web Bot Auth、挑战平台 | 跨层一致性识别伪造客户端；识别可信 AI Agent |
+| Bot 治理 | CDN 归一化 `JA4H` + CDN 透传/直采 `JA4`/`JA4T`、Web Bot Auth、挑战平台 | 企业内部自用全套启用；识别伪造客户端与可信 AI Agent |
 | 智能面 | 旁路流式特征 + GBDT/SLM 异步评分 | 零日变种、业务滥用，绝不阻塞热路径 |
-| 控制面 | Go + 签名不可变策略包拉取分发 | 数据面独立于控制面运行 |
+| 控制面 | Go + 签名不可变策略包拉取分发 | 已确认采用 Go（[ADR-0004](adr/0004-control-plane-and-distribution.md)）；数据面独立于控制面运行 |
 
 ## 2. 总体架构
 
 ```mermaid
 flowchart TB
-    C["客户端（HTTP/1.1 · H2 · H3 · gRPC · WS）"] --> L4["L4 LB（一致性哈希 / PROXY v2）"]
+    C["客户端（HTTP/1.1 · H2 · H3 · gRPC · WS）"] --> CDN["前置 CDN（主流量）/ 直连入口"]
+    CDN --> L4["L4 LB（回源接入 / 一致性哈希 / PROXY v2）"]
     subgraph DP["数据面（Rust + eBPF，无状态 Cell 集群）"]
-        XDP["Tier 1：eBPF/XDP 内核阻断"] --> TLS["Tier 2：TLS 终止 / QUIC Frontend / JA4"]
+        XDP["Tier 1：eBPF/XDP（防绕过 CDN 直打洪水 + 直连封禁）"] --> TLS["Tier 2：Origin Cloaking / TLS 终止 / JA4·JA4H"]
         TLS --> PIPE["Tier 3：流水线 名单 → 限流 → 规则/语义 → 决策"]
     end
     L4 --> XDP
@@ -66,5 +67,5 @@ flowchart TB
 4. **先观察、再灰度、后拦截**：回放 → Shadow → 金丝雀 Cell → 分波次 → 全量；二进制/策略/内核程序三轨独立发布。
 5. **解析严格一致**：拒绝歧义报文，按后端画像规范化，持续差分测试，杜绝请求走私与解析差异绕过。
 6. **一切可观测、可回滚、可审计**：每个降级与拦截都有指标与事件；每次变更都有版本、审批与一键回滚。
-7. **许可证合规**：禁用 Intel Hyperscan ≥ 5.5；JA4+（FoxIO 许可）仅限内部使用（[ADR-0006](adr/0006-fingerprint-licensing.md)）。
-8. **遗留环境自适应与平滑兼容**：自动探测内核/CPU/网络拓扑并在 4 级画像间优雅降级，守住防走私硬底线的前提下支持渐进兼容与存量 WAF 并存迁移（[ADR-0007](adr/0007-legacy-deployment-adaptation.md)）。
+7. **许可证合规**：禁用 Intel Hyperscan ≥ 5.5；系统已确认为企业内部自用，`JA4+`（FoxIO 许可）默认启用并保留 `ja4plus` feature 隔离与源码署名（[ADR-0006](adr/0006-fingerprint-licensing.md)）。
+8. **前置 CDN 与遗留环境深度适配**：默认开启源站隐身（Origin Cloaking）、多 CDN 右起可信跳 IP 提取、CDN 注入头剥离后的 `JA4H` 归一化及跨节点热点限流同步；自动在 4 级环境画像间优雅降级（[ADR-0007](adr/0007-legacy-deployment-adaptation.md)、[ADR-0008](adr/0008-cdn-fronted-architecture.md)）。

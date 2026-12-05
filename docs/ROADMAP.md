@@ -27,7 +27,7 @@ flowchart LR
 | 版本 | 主题 | 预估周期* | 流量覆盖目标 |
 | :--- | :--- | :--- | :--- |
 | M0 | 工程基座 | 4 周 | — |
-| v0.1 | 透明高性能代理 | 6~8 周 | 镜像 + 1% |
+| v0.1 | 透明高性能代理与源站隐身 | 6~8 周 | CDN 回源 0.1%~1% 真实流量 |
 | v0.2 | 基础准入、策略分发、Shadow | 4~6 周 | 5% |
 | v0.3 | CC 限流与无回溯特征防护 | 6 周 | 10~20% |
 | v0.4 | 语义检测与 OWASP 防护 | 8~10 周 | 30% |
@@ -66,22 +66,22 @@ flowchart LR
 
 ## 第一阶段：最小可行集与零风险生产接入
 
-### v0.1 — 透明高性能代理底座
+### v0.1 — 透明高性能代理底座与源站隐身
 
 - **核心范围**：
   - Pingora L7 反向代理：H1.0/H1.1/H2/WebSocket/gRPC 透传、SSE/大上传零缓冲流式转发、Sticky Session（按需）、TLS 终止（BoringSSL，支持按域开关 `X25519MLKEM768` 与 TLS 1.2 回退、非 SNI 默认证书）、SNI 选证、上游健康检查、共享连接池。
-  - **客户端真实 IP 信任链**（PROXY v1/v2、TOA、按 CDN/网关 CIDR 右起剥离 XFF）、请求 ID 注入、W3C Trace 透传。
+  - **前置 CDN 信任链与源站隐身（Origin Cloaking）**：按 CDN 厂商绑定回源 CIDR 右起剥离 XFF、支持回源 CIDR 双缓冲同步、默认拒绝非 CDN CIDR 绕过直打源站（见 [ADR-0008](adr/0008-cdn-fronted-architecture.md)）；兼容 PROXY v1/v2、TOA、请求 ID 注入、W3C Trace 透传。
   - **协议防护基线与遗留兼容**：Header/Body/连接数限额、慢速连接超时、HTTP/2 Rapid Reset / CONTINUATION Flood / MadeYouReset 防护、防走私硬底线 + `Strict/Balanced/Legacy-Compat` 三级兼容画像。
   - 4 级运行环境自动探测（`Full/VM/K8s/Legacy`）、全局 Fail-Open 开关与阶段预算框架；本地配置与加密密钥 LKG；`/livez` `/readyz`（防雪崩红线）。
   - 指标（Prometheus）+ 异步结构化日志 → Vector → ClickHouse（或直写现有 Syslog/ES）。
   - Pingora 优雅升级（FD 接管 + systemd 托管 + H2 `GOAWAY` 分级排空）。
-- **非目标**：任何安全规则；HTTP/3；控制面。
-- **生产验证**：先模式 C1（现网网关 L7 HTTP 镜像，配置非阻塞防反压）7×24 烤机；再 1% 非核心域名透明接入（模式 A）。
+- **非目标**：任何内容特征拦截规则；HTTP/3；图形化控制面。
+- **生产验证**：预发三机压测床完成 7×24 烤机后，直接在 **CDN 回源源站池切入 0.1% → 1% 真实流量**（模式 A，开启 CDN 回源健康检查与 5xx/超时秒级自动回切原源站；Mode C1 镜像作为可选辅助）。
 - **验收门禁**：
   - Profile A / B-0（无规则基准）吞吐 ≥ 同硬件 Nginx 基线的 100%，新增 P99 ≤ 0.5ms；
-  - 7×24 无崩溃、无内存增长趋势；优雅升级与节点摘除零请求失败；
+  - 预发烤机与生产灰度 7×24 无崩溃、无内存增长趋势；优雅升级与节点摘除零请求失败；非 CDN 直打请求 100% 被 Origin Cloaking 拦截；
   - H2 攻击模拟（Profile E）下节点保持可用；L4 健康检查在单上游故障或高压下不发生误摘除雪崩。
-- **回滚**：DNS/LB 权重切回原链路（原链路保温）。
+- **回滚**：CDN 回源源站池权重秒切回原源站（或健康检查自动摘除）。
 
 ### v0.2 — 基础准入、策略分发与 Shadow 模式
 
@@ -97,7 +97,7 @@ flowchart LR
 ### v0.3 — CC 限流与无回溯基础特征防护
 
 - **核心范围**：
-  - GCRA 多维限流 + 有界键空间；L4 一致性哈希亲和 + 节点配额分摊（无亲和传统 L4 自动降级为方案 B）。
+  - GCRA 多维限流 + 有界键空间；路由总量配额分摊 + **针对前置 CDN 多回源节点散列的热点限流键跨节点快通广播**（直连域保留 L4 一致性哈希亲和，见 [ADR-0008](adr/0008-cdn-fronted-architecture.md)）。
   - Vectorscan（按平台独立分发工件）+ `regex-automata`（老旧 `x86-64-v2` 自动降级纯 Rust）预过滤/确认引擎；首批高置信度托管规则（扫描器、敏感路径、基础 SQLi/XSS/RCE）。
   - **规则单测框架 + 离线回放回归**（发布前门禁）；过载分级 L0~L3。
 - **非目标**：语义检测；集中计数服务。
@@ -138,9 +138,9 @@ flowchart LR
 ### v0.6 — eBPF/XDP 内核卸载与 HTTP/3 接入
 
 - **核心范围**：
-  - Aya 实现的 XDP 阻断 Map、L4 速率限制、SYN 防护（强制内置 **Never-Drop 基础设施白名单** 与 IPIP/GRE/VLAN 隧道解封装）；用户态热点自动下沉（带 TTL，SNAT 场景自动禁用源 IP 级 XDP 封禁）。
-  - `TCP_SAVE_SYN`/eBPF 采集 TCP 特征（为 JA4T 准备）。
-  - **QUIC Frontend**（quiche）提供 HTTP/3，通过**已认证 UDS 元数据信封**传递真实 IP/SNI/QUIC JA4，共享证书与 Ticket 缓存，L4 UDP/443 对接 QUIC-LB CID 路由（见 [ADR-0002](adr/0002-tls-and-http3.md)）。
+  - Aya 实现的 XDP 阻断 Map、L4 速率限制、SYN 防护（强制内置 **Never-Drop 基础设施白名单** 保护全部 CDN 回源网段，重点在网卡层秒级丢弃**绕过 CDN 直打源站的洪水**，支持 IPIP/GRE/VLAN 隧道解封装）；用户态热点自动下沉（带 TTL，SNAT 场景自动禁用源 IP 级 XDP 封禁）。
+  - `TCP_SAVE_SYN`/eBPF 采集直连域 TCP 特征（为 JA4T 准备）。
+  - **QUIC Frontend**（quiche）针对**非 CDN 直连域名**按需提供 HTTP/3，通过**已认证 UDS 元数据信封**传递真实 IP/SNI/QUIC JA4，共享证书与 Ticket 缓存，L4 UDP/443 对接 QUIC-LB CID 路由（见 [ADR-0002](adr/0002-tls-and-http3.md)、[ADR-0008](adr/0008-cdn-fronted-architecture.md)）。
 - **前置条件**：节点内核 ≥ 6.1、网卡支持原生 XDP；明确与现有高防/清洗设备的分工。
 - **生产验证**：XDP 先 `PASS + 计数` 核对，再 `DROP`；HTTP/3 先对金丝雀 Cell 通过 `Alt-Svc` 开放。
 - **验收门禁**：原生 XDP 单核丢包 ≥ 500 万 PPS（Profile F，视网卡驱动），基础设施 Never-Drop 误丢包 = 0；攻击期间正常请求 P99 无显著波动；HTTP/3 新增 P99 ≤ 1ms。
@@ -149,7 +149,7 @@ flowchart LR
 ### v0.7 — JA4 指纹与分层 Bot 管理
 
 - **核心范围**：
-  - JA4（默认）+ JA4H/JA4T（`ja4plus` feature，**仅内部使用**，见 [ADR-0006](adr/0006-fingerprint-licensing.md)）；按指纹聚合限流；跨层一致性检测。
+  - **企业内部自用全套启用 `ja4plus`**：默认启用剔除 CDN 注入头后的归一化 **`JA4H`** + CDN 受信回源头透传 **`JA4`** + 直连域原生 **`JA4`/`JA4T`**（保留 `ja4plus` feature 隔离与 FoxIO 署名，见 [ADR-0006](adr/0006-fingerprint-licensing.md)、[ADR-0008](adr/0008-cdn-fronted-architecture.md)）；按指纹聚合限流与跨层一致性检测。
   - 挑战平台（**客户端类型感知**）：浏览器端无感 JS PoW / 交互式验证，API/gRPC/App 端返回结构化 JSON 429·403 / gRPC 状态码 / Tarpit / 蜜罐数据。
   - **Web Bot Auth（RFC 9421）验证**：识别可信爬虫与 AI Agent，支持"已验证 ≠ 已授权"的策略配置；AI 爬虫访问策略。
 - **注意**：前置 CDN 终止 TLS 的域名需 CDN 透传指纹（见[部署架构 §2.1](DEPLOYMENT.md#21-前置多-cdn-时的关键注意事项)）。

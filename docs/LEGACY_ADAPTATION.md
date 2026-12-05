@@ -89,9 +89,11 @@ flowchart LR
 
 ### 4.1 多 CDN 并存下的真实 IP 与指纹提取
 
-企业常同时采购多家 CDN 并按地域或故障切换调度。TWAF 支持**按来源 CIDR 绑定的多套信任策略**：
+企业常同时采购多家 CDN 并按地域或故障切换调度（已确认本项目主流流量前置有 CDN，见 [ADR-0008](adr/0008-cdn-fronted-architecture.md)）。TWAF 支持**按来源 CIDR 绑定的多套信任与源站隐身策略**：
+- **源站隐身（Origin Cloaking）**：标记为"仅限 CDN 回源"的域名，在连接/Header 阶段直接拒绝非受信 CDN CIDR 的直连请求（或校验回源 mTLS / 签名头），封堵绕过 CDN 直打源站漏洞。
 - **禁止全局盲信单一头**：若直连或经 CDN-A 接入，绝不允许客户端伪造 CDN-B 的专属头（如 `True-Client-IP`）。
-- **信任链配置模型**：每个 CDN 厂商或接入层定义一条 `TrustedHopProfile`（包含 `cidrs`、IP 优先头列表、是否信任 `PROXY Protocol v1/v2`、指纹透传头名称）。
+- **信任链配置模型**：每个 CDN 厂商或接入层定义一条 `TrustedHopProfile`（包含 `cidrs`、IP 优先头列表、是否信任 `PROXY Protocol v1/v2`、TLS `JA4` 透传头名称、以及 **CDN 注入头剥离列表**）。
+- **CDN 归一化 `JA4H`**：在计算 `JA4H`（HTTP 客户端指纹）前，先剔除匹配当前 `TrustedHopProfile` 的 CDN 附加头（如 `Via`、`CDN-Loop`、`X-Forwarded-*` 及厂商追踪头），确保同一用户跨越不同 CDN 节点回源时 `JA4H` 恒定。
 - **右起可信跳剥离**：解析 `X-Forwarded-For` 时**从右向左**逐跳剥离命中当前已配置受信代理 CIDR 的 IP，取第一个非受信 IP 作为真实客户端 IP；同时保留原始直连 IP（`net.peer_ip`）与完整信任链供审计。
 
 ### 4.2 传统 L4 负载均衡兼容

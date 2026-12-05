@@ -1,6 +1,6 @@
 # ADR-0002：TLS 采用 BoringSSL，HTTP/3 由独立 QUIC Frontend 承担
 
-- 状态：提议
+- 状态：已接受
 - 日期：2026-12-05
 
 ## 背景
