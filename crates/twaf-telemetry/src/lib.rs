@@ -1,6 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! Format-preserving sanitization for replay sampling and privacy-compliant node-side redaction.
+//! Telemetry primitives: Prometheus metrics, non-blocking access logging, and format-preserving sanitization.
+
+pub mod access_log;
+pub mod metrics;
+
+pub use access_log::{AccessLogRecord, AsyncAccessLogger};
+pub use metrics::{LatencyHistogram, MetricsRegistry};
 
 /// Deterministic length- and character-class-preserving redactor.
 ///
@@ -61,6 +67,21 @@ pub fn is_sensitive_header(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{self, Write};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct BlockingWriter;
+    impl Write for BlockingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn redaction_is_deterministic_and_preserves_length_and_classes() {
@@ -79,5 +100,41 @@ mod tests {
             assert_eq!(orig.is_ascii_lowercase(), red.is_ascii_lowercase());
             assert_eq!(orig.is_ascii_uppercase(), red.is_ascii_uppercase());
         }
+    }
+
+    #[test]
+    fn prometheus_rendering_and_non_blocking_drop_counter() {
+        let metrics = Arc::new(MetricsRegistry::new("Vm"));
+        metrics.requests_pass.fetch_add(3, Ordering::Relaxed);
+        metrics
+            .p2_headers_latency
+            .observe(Duration::from_micros(250));
+        let text = metrics.render_prometheus();
+        assert!(text.contains("twaf_requests_total{action=\"pass\"} 3"));
+        assert!(text.contains("twaf_runtime_profile{profile=\"Vm\"} 1"));
+        assert!(text
+            .contains("twaf_phase_duration_seconds_bucket{phase=\"p2_headers\",le=\"0.0005\"} 1"));
+
+        let logger = AsyncAccessLogger::with_writer(1, BlockingWriter, Arc::clone(&metrics));
+        for i in 0..20 {
+            logger.log(AccessLogRecord {
+                ts_ms: i,
+                request_id: format!("req-{i}"),
+                traceparent: None,
+                peer_ip: "127.0.0.1".to_string(),
+                client_ip: "127.0.0.1".to_string(),
+                cdn_vendor: None,
+                host: "example.com".to_string(),
+                method: "GET".to_string(),
+                path: "/".to_string(),
+                status: 200,
+                action: "pass".to_string(),
+                reason: "ok".to_string(),
+                upstream: Some("127.0.0.1:8081".to_string()),
+                duration_us: 100,
+                fail_open: false,
+            });
+        }
+        assert!(metrics.telemetry_dropped_access_log.load(Ordering::Relaxed) > 0);
     }
 }

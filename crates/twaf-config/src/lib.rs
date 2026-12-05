@@ -1,10 +1,22 @@
 #![forbid(unsafe_code)]
 
-//! Bundle schema, monotonic anti-rollback verification, CDN trust profiles, and readiness invariants.
+//! Bundle schema, monotonic anti-rollback verification, CDN trust profiles, LKG config, and readiness invariants.
+
+pub mod network;
+pub mod proxy_config;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use twaf_core::OverloadLevel;
+
+pub use network::{
+    normalize_ip, CidrMatcher, ClientIpResolution, CompiledTrustedHop, NetworkConfigError,
+    OriginCloakingEvaluator, TrustedHopTable,
+};
+pub use proxy_config::{
+    load_config_with_lkg, ConfigLoadError, ConfigSource, ProxyConfig, RouteConfig, TlsListenConfig,
+    UpstreamConfig,
+};
 
 /// Immutable, content-addressed, signed policy bundle manifest (platform-independent).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,8 +65,11 @@ pub struct TrustedHopProfile {
     pub vendor: String,
     pub cidrs: Vec<String>,
     pub real_ip_headers: Vec<String>,
+    #[serde(default)]
     pub trust_proxy_protocol: bool,
+    #[serde(default)]
     pub ja4_passthrough_header: Option<String>,
+    #[serde(default)]
     pub cdn_strip_headers: Vec<String>,
 }
 
@@ -62,7 +77,9 @@ pub struct TrustedHopProfile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct OriginCloakingConfig {
     pub enabled: bool,
+    #[serde(default)]
     pub allowed_cdn_cidrs: Vec<String>,
+    #[serde(default)]
     pub never_drop_infrastructure_cidrs: Vec<String>,
 }
 
@@ -92,6 +109,8 @@ impl HealthState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use twaf_core::{BackendProfile, CompatProfile};
 
     #[test]
     fn readyz_ignores_l3_overload_and_upstream_outage() {
@@ -129,5 +148,152 @@ mod tests {
                 incoming: 10
             })
         );
+    }
+
+    #[test]
+    fn multi_cdn_right_to_left_xff_and_spoofing_rejection() {
+        let table = TrustedHopTable::compile(&[
+            TrustedHopProfile {
+                vendor: "cdn-a".to_string(),
+                cidrs: vec!["10.10.0.0/16".to_string()],
+                real_ip_headers: vec!["X-CDN-A-IP".to_string(), "X-Forwarded-For".to_string()],
+                trust_proxy_protocol: false,
+                ja4_passthrough_header: Some("X-CDN-JA4".to_string()),
+                cdn_strip_headers: vec!["Via".to_string()],
+            },
+            TrustedHopProfile {
+                vendor: "cdn-b".to_string(),
+                cidrs: vec!["10.20.0.0/16".to_string()],
+                real_ip_headers: vec!["X-CDN-B-IP".to_string(), "X-Forwarded-For".to_string()],
+                trust_proxy_protocol: false,
+                ja4_passthrough_header: None,
+                cdn_strip_headers: vec![],
+            },
+        ])
+        .unwrap();
+
+        // Untrusted client cannot spoof XFF or CDN headers.
+        let untrusted = table.extract_client_ip(
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+            &[("X-CDN-A-IP", "1.1.1.1"), ("X-Forwarded-For", "8.8.8.8")],
+        );
+        assert_eq!(
+            untrusted.client_ip,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))
+        );
+        assert!(untrusted.untrusted_forwarded_ignored);
+        assert_eq!(untrusted.cdn_vendor, None);
+
+        // CDN-A peer ignores CDN-B header and strips right-to-left trusted hops from XFF.
+        let from_cdn_a = table.extract_client_ip(
+            IpAddr::V6(Ipv4Addr::new(10, 10, 1, 5).to_ipv6_mapped()),
+            &[
+                ("X-CDN-B-IP", "9.9.9.9"),
+                (
+                    "X-Forwarded-For",
+                    "6.6.6.6, 198.51.100.77, 10.20.3.4, 10.10.1.5",
+                ),
+                ("X-CDN-JA4", "t13d1516h2_abc_def"),
+            ],
+        );
+        assert_eq!(from_cdn_a.cdn_vendor.as_deref(), Some("cdn-a"));
+        assert_eq!(
+            from_cdn_a.client_ip,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))
+        );
+        assert_eq!(
+            from_cdn_a.ja4_passthrough.as_deref(),
+            Some("t13d1516h2_abc_def")
+        );
+    }
+
+    #[test]
+    fn origin_cloaking_and_longest_prefix_route_and_lkg_fallback() {
+        let evaluator = OriginCloakingEvaluator::compile(
+            &["10.10.0.0/16".to_string()],
+            &["192.168.100.0/24".to_string()],
+        )
+        .unwrap();
+        assert!(evaluator.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 10, 2, 3))));
+        assert!(evaluator.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 100, 5))));
+        assert!(!evaluator.is_allowed(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))));
+        assert!(!evaluator.is_allowed(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+
+        let cfg = ProxyConfig {
+            listen: "127.0.0.1:8080".to_string(),
+            admin_listen: "127.0.0.1:9090".to_string(),
+            tls: None,
+            max_header_bytes: 65536,
+            access_log_capacity: 1024,
+            access_log_path: None,
+            global_fail_open: false,
+            origin_cloaking: OriginCloakingConfig::default(),
+            trusted_hops: vec![],
+            routes: vec![
+                RouteConfig {
+                    id: "root".to_string(),
+                    host: "www.example.com".to_string(),
+                    path_prefix: "/".to_string(),
+                    require_cdn_origin: true,
+                    compat_profile: CompatProfile::Balanced,
+                    backend_profile: BackendProfile::NginxGo,
+                    sticky_cookie: None,
+                    upstreams: vec![UpstreamConfig {
+                        addr: "127.0.0.1:9001".to_string(),
+                        tls: false,
+                        sni: None,
+                        connect_timeout_ms: 1000,
+                        read_timeout_ms: 5000,
+                        idle_timeout_ms: 30000,
+                    }],
+                },
+                RouteConfig {
+                    id: "legacy-pay".to_string(),
+                    host: "www.example.com".to_string(),
+                    path_prefix: "/pay".to_string(),
+                    require_cdn_origin: false,
+                    compat_profile: CompatProfile::LegacyCompat,
+                    backend_profile: BackendProfile::TomcatSpring,
+                    sticky_cookie: Some("JSESSIONID".to_string()),
+                    upstreams: vec![UpstreamConfig {
+                        addr: "127.0.0.1:9002".to_string(),
+                        tls: false,
+                        sni: None,
+                        connect_timeout_ms: 1000,
+                        read_timeout_ms: 5000,
+                        idle_timeout_ms: 30000,
+                    }],
+                },
+            ],
+        };
+
+        assert_eq!(
+            cfg.resolve_route("www.example.com:443", "/pay/checkout")
+                .map(|r| r.id.as_str()),
+            Some("legacy-pay")
+        );
+        assert_eq!(
+            cfg.resolve_route("www.example.com", "/payment-info")
+                .map(|r| r.id.as_str()),
+            Some("root")
+        );
+
+        let dir = std::env::temp_dir().join("twaf-config-lkg-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let primary = dir.join("twaf.toml");
+        let lkg = dir.join("twaf.lkg.json");
+        std::fs::write(&primary, toml::to_string(&cfg).unwrap()).unwrap();
+
+        let (loaded, src) = load_config_with_lkg(&primary, Some(&lkg)).unwrap();
+        assert_eq!(src, ConfigSource::Primary);
+        assert_eq!(loaded.routes.len(), 2);
+
+        // Corrupt primary and ensure LKG fallback succeeds.
+        std::fs::write(&primary, "invalid = [toml").unwrap();
+        let (fallback, src2) = load_config_with_lkg(&primary, Some(&lkg)).unwrap();
+        assert_eq!(src2, ConfigSource::LkgFallback);
+        assert_eq!(fallback.routes.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

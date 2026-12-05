@@ -1,10 +1,18 @@
 #![forbid(unsafe_code)]
 
-//! TWAF data-plane binary entry point (M0 skeleton: environment profile detection & readiness contract).
+//! TWAF data-plane binary entry point (v0.1 Pingora L7 proxy, BoringSSL, Origin Cloaking, Admin API).
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
-use twaf_config::HealthState;
+use pingora::listeners::tls::TlsSettings;
+use pingora::prelude::*;
+use pingora::services::background::GenBackgroundService;
+use twaf_config::{load_config_with_lkg, ConfigSource, HealthState};
 use twaf_core::{detect_runtime_profile, OverloadLevel};
+use twaf_proxy::{AdminBackgroundService, SharedState, TwafProxy};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -13,6 +21,22 @@ use twaf_core::{detect_runtime_profile, OverloadLevel};
     about = "TWAF high-traffic WAAP data plane"
 )]
 struct Cli {
+    /// Path to primary proxy TOML/JSON configuration file.
+    #[arg(long, default_value = "deploy/config/twaf.example.toml")]
+    config: PathBuf,
+
+    /// Optional Last-Known-Good (LKG) snapshot path for offline fallback recovery.
+    #[arg(long)]
+    lkg_path: Option<PathBuf>,
+
+    /// Perform Pingora graceful binary upgrade by inheriting listening FDs from running server.
+    #[arg(long)]
+    upgrade: bool,
+
+    /// Run Pingora server in daemon mode.
+    #[arg(long)]
+    daemon: bool,
+
     /// Detect adaptive runtime environment profile (Full/VM/K8s/Legacy) and exit.
     #[arg(long)]
     detect_profile: bool,
@@ -20,9 +44,13 @@ struct Cli {
     /// Print health contract diagnostics (/livez and /readyz invariants) and exit.
     #[arg(long)]
     check_health_contract: bool,
+
+    /// Validate configuration file (+ optional LKG) and exit.
+    #[arg(long)]
+    check_config: Option<PathBuf>,
 }
 
-fn main() {
+fn main() -> ExitCode {
     let cli = Cli::parse();
     let profile = detect_runtime_profile();
 
@@ -35,7 +63,7 @@ fn main() {
                 "runtime_profile": profile,
             })
         );
-        return;
+        return ExitCode::SUCCESS;
     }
 
     if cli.check_health_contract {
@@ -51,11 +79,98 @@ fn main() {
             state.is_live(),
             state.is_ready()
         );
-        return;
+        return ExitCode::SUCCESS;
     }
 
-    println!(
-        "twaf-proxy M0 skeleton initialized (profile={:?}; Pingora HTTP/TLS proxy binds in v0.1)",
-        profile
+    if let Some(check_path) = &cli.check_config {
+        return match load_config_with_lkg(check_path, cli.lkg_path.as_deref()) {
+            Ok((cfg, src)) => match SharedState::from_config(cfg) {
+                Ok(st) => {
+                    println!(
+                        "config_ok=true source={:?} routes={} profile={:?}",
+                        src,
+                        st.config.routes.len(),
+                        st.runtime_profile
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("config compile error: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(err) => {
+                eprintln!("config load error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let (cfg, src) = match load_config_with_lkg(&cli.config, cli.lkg_path.as_deref()) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("fatal: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if src == ConfigSource::LkgFallback {
+        eprintln!("warning: primary config failed; started from LKG snapshot");
+    }
+
+    let listen_addr = cfg.listen.clone();
+    let admin_addr = cfg.admin_listen.clone();
+    let tls_cfg = cfg.tls.clone();
+
+    let state = match SharedState::from_config(cfg) {
+        Ok(st) => st,
+        Err(err) => {
+            eprintln!("fatal: failed to compile config: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let opt = Opt {
+        upgrade: cli.upgrade,
+        daemon: cli.daemon,
+        ..Opt::default()
+    };
+
+    let mut server = match Server::new(Some(opt)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("fatal: Pingora Server::new failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    server.bootstrap();
+
+    let mut proxy_service =
+        http_proxy_service(&server.configuration, TwafProxy::new(Arc::clone(&state)));
+    proxy_service.add_tcp(&listen_addr);
+
+    if let Some(tls) = tls_cfg {
+        let mut tls_settings = match TlsSettings::intermediate(&tls.cert_path, &tls.key_path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("fatal: TLS init failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if tls.enable_h2 {
+            tls_settings.enable_h2();
+        }
+        proxy_service.add_tls_with_settings(&tls.listen, None, tls_settings);
+    }
+
+    let admin_service = GenBackgroundService::new(
+        "twaf-admin".to_string(),
+        Arc::new(AdminBackgroundService {
+            listen_addr: admin_addr,
+            state,
+        }),
     );
+
+    server.add_service(proxy_service);
+    server.add_service(admin_service);
+    server.run_forever();
 }

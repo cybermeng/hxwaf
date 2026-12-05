@@ -34,8 +34,12 @@ jobs:
 
   rust-check:
     runs-on: ubuntu-latest
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
       - uses: actions/checkout@v4
+      - name: Install native build dependencies for BoringSSL
+        run: sudo apt-get update && sudo apt-get install -y cmake perl ninja-build pkg-config clang
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -45,6 +49,7 @@ jobs:
       - run: cargo test --workspace
       - run: cargo run -p twaf-rule-test -- rules/examples
       - run: cargo run -p twaf-proxy -- --detect-profile
+      - run: cargo run -p twaf-proxy -- --check-config deploy/config/twaf.example.toml
 
   go-check:
     runs-on: ubuntu-latest

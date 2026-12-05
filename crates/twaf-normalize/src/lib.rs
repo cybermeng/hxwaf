@@ -15,6 +15,31 @@ pub enum FramingError {
     IllegalControlByte,
     #[error("header name contains underscore in Strict compat profile")]
     UnderscoreHeaderRejected,
+    #[error("total header size {actual} exceeds limit {limit}")]
+    HeaderTooLarge { actual: usize, limit: usize },
+}
+
+/// Validates total header byte size budget to bound memory and parser work.
+pub fn validate_header_limits(
+    headers: &[(&str, &str)],
+    max_header_bytes: usize,
+) -> Result<(), FramingError> {
+    let total: usize = headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
+    if total > max_header_bytes {
+        return Err(FramingError::HeaderTooLarge {
+            actual: total,
+            limit: max_header_bytes,
+        });
+    }
+    Ok(())
+}
+
+/// Identifies internal TWAF/WAF trust headers that must be stripped at public ingress.
+pub fn is_untrusted_internal_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("x-twaf-internal-")
+        || lower == "x-twaf-replay-meta"
+        || lower == "x-waf-inspected"
 }
 
 /// Validates HTTP headers against hard anti-smuggling invariants plus configurable CompatProfile rules.
@@ -158,5 +183,21 @@ mod tests {
         let ok = bounded_percent_decode(b"%2527", 3);
         assert!(!ok.decode_depth_exceeded);
         assert_eq!(ok.bytes, b"'");
+    }
+
+    #[test]
+    fn enforces_header_size_limit_and_strips_internal_headers() {
+        let big = "a".repeat(200);
+        let headers = [("X-Test", big.as_str())];
+        assert_eq!(
+            validate_header_limits(&headers, 128),
+            Err(FramingError::HeaderTooLarge {
+                actual: 210,
+                limit: 128
+            })
+        );
+        assert!(is_untrusted_internal_header("X-TWAF-Internal-Auth"));
+        assert!(is_untrusted_internal_header("X-WAF-Inspected"));
+        assert!(!is_untrusted_internal_header("X-Request-Id"));
     }
 }
