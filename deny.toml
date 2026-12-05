@@ -1,4 +1,4 @@
-# cargo-deny configuration for TWAF
+# cargo-deny configuration for HXWAF
 # Enforces license compliance (ADR-0003: ban proprietary Hyperscan >= 5.5,
 # ADR-0006: FoxIO-1.1 internal-use only isolation).
 

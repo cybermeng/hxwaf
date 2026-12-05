@@ -1,4 +1,4 @@
-# TWAF 长期演进路线图
+# HXWAF 长期演进路线图
 
 > 状态：已确认 v1.0 ｜ 更新：2026-12-05
 > 关联文档：[技术架构](TECHNICAL_ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [遗留适配](LEGACY_ADAPTATION.md) · [验证与测试](TESTING_AND_VALIDATION.md) · [运维手册](OPERATIONS.md) · [技术雷达](TECH_RADAR.md)
@@ -49,7 +49,7 @@ flowchart LR
 | **M0：工程基座就绪** | `M0` | T + 1 月（4 周） | 0% | 三机压测床与同机 Nginx 基线落盘，CI/Fuzz/原始字节回放工具就绪，**用实测数据校准性能与排期** | 架构 / QA |
 | **M1：生产真流量破冰** | `v0.1` | T + 2.5~3 月 | CDN 回源 0.1%→1% | **解决“敢上生产”**：真实串联性能 ≥ Nginx、Origin Cloaking 防绕过直打生效、CDN 回源异常秒级自动切回 | SRE / 试点业务 |
 | **M2：MVP 安全防线上线** | `v0.2 ~ v0.3` | T + 5.5~6 月 | 10%~20% | **具备实战止血能力**：30s 紧急封禁、多维 CC 抗突发（含 CDN 跨节点热点快通）、高频扫描拦截与 L0~L3 过载保护 | 安全运营 / SRE |
-| **M3：规模化替代旧 WAF** | `v0.4 ~ v0.5` | T + 9~10 月 | 50% 核心流量 | **具备下线存量商业/老旧 WAF 条件**：语义检测大幅压低误报、`twaf-migrate` 规则迁移对账、Go 控制面 5min 0day 虚拟补丁与 ACA 自动回滚 | 安全运营 / 业务方 / SRE |
+| **M3：规模化替代旧 WAF** | `v0.4 ~ v0.5` | T + 9~10 月 | 50% 核心流量 | **具备下线存量商业/老旧 WAF 条件**：语义检测大幅压低误报、`hxwaf-migrate` 规则迁移对账、Go 控制面 5min 0day 虚拟补丁与 ACA 自动回滚 | 安全运营 / 业务方 / SRE |
 | **M4：全量现代化 WAAP** | `v0.6 ~ v0.8` | T + 14~16 月 | **100% 全量** | **全面防护升级**：XDP 抗绕过源站洪水、`JA4H`/`JA4` 反爬虫与代理池治理、Web Bot Auth 与 API 资产/正安全校验 | 安全 / 核心业务线 / SRE |
 | **M5：AI 时代与多区终态** | `v0.9 ~ v1.0` | T + 19~22 月 | 100% + AI 流量 | **面向未来演进**：异步 AI 风控与智能运营降本、Wasm 租户扩展、LLM/Agent 护栏、跨 Region RTO ≤ 5min 容灾 | 安全 / 架构 / 业务高管 |
 
@@ -58,7 +58,7 @@ flowchart LR
 | 能力 | M0~v0.1 | v0.2~v0.3 | v0.4~v0.5 | v0.6~v0.8 | v0.9~v1.0 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **稳定性** | Fail-Open、预算框架、H2 攻击防护、LKG | 过载分级 L0~L3 | 路由级 Fail-Closed、检测器熔断 | Cell + Shuffle Sharding | 多区域联邦容灾 |
-| **可运维** | 指标/日志骨架、Runbook 首批 | `twafctl`、Kill Switch | 控制面、ACA、自动回滚 | 混沌演练常态化 | LLM 辅助运营 |
+| **可运维** | 指标/日志骨架、Runbook 首批 | `hxwafctl`、Kill Switch | 控制面、ACA、自动回滚 | 混沌演练常态化 | LLM 辅助运营 |
 | **可扩展** | Monorepo、Protobuf 契约 | DSL + 字段目录 | Detector trait、信号决策解耦 | Codec 插件 | Wasm 插件 |
 | **安全质量** | Fuzz、供应链扫描 | 规则单测框架 | 差分测试、回放回归 | 红队常态化 | — |
 | **前沿性** | PQ TLS | — | — | eBPF、HTTP/3、JA4、Web Bot Auth | AI 安全、Privacy Pass |
@@ -70,7 +70,7 @@ flowchart LR
 - **核心范围**：
   - Monorepo 骨架（Cargo workspace + Go 模块 + `proto/`），CI（构建、`clippy`、单测、`Miri`/`ASan`/`loom`、`cargo-deny`/`cargo-audit`、SBOM、签名）。
   - **三机物理隔离压测床**：固化开环压测 Profile A~E 与目标硬件，产出同硬件 **Nginx 基线**；CI 性能回退门禁。
-  - **Fuzz 框架**与首批 HTTP 解析语料；**原始字节保真录制与无副作用回放工具（`twaf-replay`，含保格式脱敏）**原型。
+  - **Fuzz 框架**与首批 HTTP 解析语料；**原始字节保真录制与无副作用回放工具（`hxwaf-replay`，含保格式脱敏）**原型。
   - 规则测试框架雏形（正/负样本用例格式）。
 - **非目标**：任何生产流量。
 - **验收门禁**：CI 全绿；Nginx 基线数据归档；回放工具能读取采样数据并重放至测试集群。
@@ -101,7 +101,7 @@ flowchart LR
 - **核心范围**：
   - DSL 最小集（IP/CIDR、Host、URI、Method、Header），支持 **`Host + Path Prefix + Method`** 粒度绑定（适配巨型单体域名），字段目录 v1；动作 `allow/log/block`，**Shadow 模式**与按请求哈希灰度。
   - **策略包协议 v1**（平台无关、不可变、签名、单调版本），以 **GitOps** 生成：Git → CI 编译/签名 → 对象存储（内网可用静态 HTTP/本地目录替代）→ 数据面拉取 → 验签 → 自检 → `ArcSwap` 切换 → LKG（见 [ADR-0004](adr/0004-control-plane-and-distribution.md)）。
-  - 紧急名单通道（独立小文件，高频轮询）；`twafctl` 首版（status / killswitch）；可选过渡模式 **C+（镜像+联动封禁）**、**E（存量网关外置鉴权）** 与 **F（L4 SNI 直通）**。
+  - 紧急名单通道（独立小文件，高频轮询）；`hxwafctl` 首版（status / killswitch）；可选过渡模式 **C+（镜像+联动封禁）**、**E（存量网关外置鉴权）** 与 **F（L4 SNI 直通）**。
 - **非目标**：图形化控制面；多租户。
 - **生产验证**：1~2 个真实业务 48 小时 Shadow 核对；演练"紧急封禁 IP"与"全局 Fail-Open"。
 - **验收门禁**：单节点切换 ≤ 1s 且零连接重置；策略包全网收敛 P99 ≤ 60s，紧急名单 ≤ 30s；单次基础规则评估新增 ≤ 50µs；坏包（签名错误/语法错误）被 100% 拒绝。
@@ -127,7 +127,7 @@ flowchart LR
 - **核心范围**：
   - 规范化管道（递归解码、GBK/GB18030 按需转码、JSON/Form/Multipart/XML 有界解析）与 **后端 HPP 解析画像**（`nginx-go`/`tomcat-spring`/`iis-asp`/`php-apache`）。
   - SQLi/XSS/命令注入语义检测器；异常评分 + Paranoia Level（PL1~PL4）；信号—决策解耦。
-  - 字段/路由级豁免；Body 截断与预算降级；**OWASP CRS v4 子集转译工具**与 **`twaf-migrate` 存量规则迁移工具**（ModSecurity SecLang / Nginx Lua / 商业 WAF 导出规则转译 + 回放等价性比对）。
+  - 字段/路由级豁免；Body 截断与预算降级；**OWASP CRS v4 子集转译工具**与 **`hxwaf-migrate` 存量规则迁移工具**（ModSecurity SecLang / Nginx Lua / 商业 WAF 导出规则转译 + 回放等价性比对）。
   - HTTP 解析差分测试接入 CI。
 - **生产验证**：回放平台对比 v0.3/v0.4 检出与误报；核心业务 `PL1 Shadow → 豁免调优 → enforce`。
 - **验收门禁**：基准攻防集（如 GoTestWAF）检出率显著提升，同时生产误报率较 v0.3 纯特征方案下降 ≥ 50%；Profile B（不含响应体检测）新增 P99 ≤ 2ms（含响应体检测 ≤ 3ms）。
@@ -139,7 +139,7 @@ flowchart LR
   - Go 控制面：多租户、RBAC/SSO、审批（4-eyes）、审计、版本与一键回滚；替换 GitOps 生产端，**分发协议不变**。
   - Rollout Controller：Cell 波次发布 + **自动金丝雀分析（ACA）** + 自动回滚。
   - 动态名单增量通道（≤ 10s）；集中异步计数服务（全局语义方案 C）。
-  - Kafka → ClickHouse 安全大盘、`twafctl explain` 请求决策还原；路由级 Fail-Closed、检测器熔断。
+  - Kafka → ClickHouse 安全大盘、`hxwafctl explain` 请求决策还原；路由级 Fail-Closed、检测器熔断。
 - **生产验证**：覆盖 50% 核心流量；0day 虚拟补丁红蓝演练；控制面整体断开演练。
 - **验收门禁**：虚拟补丁从编写到金丝雀生效 ≤ 5min；紧急名单收敛 P99 ≤ 10s；控制面断开 24h 数据面无影响。
 - **回滚**：控制面异常时退回 GitOps 生产端（协议兼容）。

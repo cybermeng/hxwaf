@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package hxwaf.v1;
+
+option go_package = "hxwaf/control-plane/gen/hxwaf/v1;hxwafv1";
+
+message SecurityEvent {
+  string request_id = 1;
+  int64 timestamp_ms = 2;
+  string tenant = 3;
+  string cell = 4;
+  string client_ip = 5;
+  string host = 6;
+  string method = 7;
+  string path = 8;
+  string action = 9;
+  uint32 total_score = 10;
+  repeated string matched_rules = 11;
+  string ja4 = 12;
+  string ja4h = 13;
+}

@@ -1,6 +1,6 @@
-# TWAF — 面向大流量互联网企业的新一代 WAAP / WAF 系统
+# HXWAF — 面向大流量互联网企业的新一代 WAAP / WAF 系统
 
-**TWAF** 面向高并发、低延迟敏感、零宕机要求的大流量互联网企业，提供 Web、API、Bot 与 AI 应用的一体化防护（WAAP）。
+**HXWAF** 面向高并发、低延迟敏感、零宕机要求的大流量互联网企业，提供 Web、API、Bot 与 AI 应用的一体化防护（WAAP）。
 
 技术路线：**eBPF/XDP 内核卸载 + Rust/Pingora 数据面 + 强类型 DSL/Vectorscan/语义检测 + 后量子 TLS 与 JA4 指纹 + Go 控制面 + 异步分析与 AI 面**。
 交付原则：**从最小可用集起步，每个小版本都可以在生产环境安全验证**。
@@ -29,7 +29,7 @@
 | [架构决策记录](docs/adr/README.md) | 关键技术决策 |
 | [文档审核报告](docs/REVIEW-2026-12.md) | 文档多轮审核发现与修订记录 |
 | [v0.1 代码审计报告](docs/CODE_REVIEW-v0.1.md) | M0/v0.1 全量代码安全、稳定性与规格一致性审计及修复闭环 |
-| [v0.2 代码审计报告](docs/CODE_REVIEW-v0.2.md) | v0.2 DSL、策略包签验、紧急名单、Mode E 与 twafctl 深度代码审计及修复闭环 |
+| [v0.2 代码审计报告](docs/CODE_REVIEW-v0.2.md) | v0.2 DSL、策略包签验、紧急名单、Mode E 与 hxwafctl 深度代码审计及修复闭环 |
 
 ## 已确认的核心架构决策
 

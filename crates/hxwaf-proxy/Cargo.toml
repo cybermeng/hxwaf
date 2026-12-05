@@ -1,0 +1,23 @@
+[package]
+name = "hxwaf-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+clap.workspace = true
+pingora.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+hxwaf-bundle = { path = "../hxwaf-bundle" }
+hxwaf-config = { path = "../hxwaf-config" }
+hxwaf-core = { path = "../hxwaf-core" }
+hxwaf-dsl = { path = "../hxwaf-dsl" }
+hxwaf-normalize = { path = "../hxwaf-normalize" }
+hxwaf-telemetry = { path = "../hxwaf-telemetry" }
+
+[dev-dependencies]
+serde_json.workspace = true

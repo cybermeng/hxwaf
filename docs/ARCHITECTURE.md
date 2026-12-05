@@ -1,4 +1,4 @@
-# TWAF 技术路线与总体架构
+# HXWAF 技术路线与总体架构
 
 > 状态：草案 v0.4 ｜ 更新：2026-12-05
 > 本文为总览。详细设计见：[技术架构](TECHNICAL_ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [遗留适配](LEGACY_ADAPTATION.md) · [验证与测试](TESTING_AND_VALIDATION.md) · [运维手册](OPERATIONS.md) · [技术雷达](TECH_RADAR.md) · [ADR](adr/README.md)

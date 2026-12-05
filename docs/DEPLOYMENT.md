@@ -1,4 +1,4 @@
-# TWAF 部署架构
+# HXWAF 部署架构
 
 > 状态：草案 v0.4 ｜ 更新：2026-12-05
 > 关联文档：[技术架构](TECHNICAL_ARCHITECTURE.md) · [遗留适配](LEGACY_ADAPTATION.md) · [验证与测试](TESTING_AND_VALIDATION.md) · [运维手册](OPERATIONS.md) · [路线图](ROADMAP.md)
@@ -11,7 +11,7 @@
 2. **Cell 化隔离爆炸半径**：数据面按 Cell 切分，任何变更以 Cell 为单位分波次推进。
 3. **容量冗余**：任一可用区（AZ）整体失效时，剩余容量仍能承载峰值 + 攻击突发。
 4. **控制面失效不影响数据面**：数据面依赖本地 LKG 持续运行。
-5. **旧链路保温**：新接入业务在 TWAF 稳定运行前，原有链路保持可随时切回。
+5. **旧链路保温**：新接入业务在 HXWAF 稳定运行前，原有链路保持可随时切回。
 
 ---
 
@@ -20,25 +20,25 @@
 ```mermaid
 flowchart LR
     subgraph A["模式 A：独立 WAF 层（推荐）"]
-        A1["CDN / 高防"] --> A2["L4 LB"] --> A3["TWAF 集群"] --> A4["L7 网关"] --> A5["源站"]
+        A1["CDN / 高防"] --> A2["L4 LB"] --> A3["HXWAF 集群"] --> A4["L7 网关"] --> A5["源站"]
     end
     subgraph B["模式 B：WAF 与入口 L7 合一（远期）"]
-        B1["L4 LB"] --> B2["TWAF（含路由/负载）"] --> B3["源站"]
+        B1["L4 LB"] --> B2["HXWAF（含路由/负载）"] --> B3["源站"]
     end
     subgraph C["模式 C：旁路镜像验证"]
         C1["现网入口"] --> C2["源站"]
-        C1 -.->|"流量镜像"| C3["TWAF Shadow 集群"]
+        C1 -.->|"流量镜像"| C3["HXWAF Shadow 集群"]
     end
 ```
 
 | 模式 | 描述 | 优点 | 风险/代价 | 适用阶段 |
 | :--- | :--- | :--- | :--- | :--- |
 | **A. 独立 WAF 层（已确认主模式）** | 位于 CDN 回源后 / L4 LB 与现有 L7 网关之间的反向代理层 | 与业务网关解耦；**借助 CDN 回源源站池做 0.1%~1% 真实流量灰度与健康检查秒级自动逃生** | 多一跳（同机房 < 0.2ms） | **v0.1 起直接以小比例真实流量验证** |
-| **B. 入口合一** | TWAF 同时承担入口 L7 路由与负载 | 少一跳、降本 | 变更耦合，需路由能力成熟 | v1.0 后按需 |
+| **B. 入口合一** | HXWAF 同时承担入口 L7 路由与负载 | 少一跳、降本 | 变更耦合，需路由能力成熟 | v1.0 后按需 |
 | **C. 旁路镜像（可选辅助）** | 复制生产流量至 Shadow 集群，首选 **L7 HTTP 镜像（Mode C1）**；加密侧包镜像受限于 TLS 1.3 前向保密无法被动解密 L7 | 零串联风险（网关须设非阻塞镜像防反压） | 需网关配合镜像配置，非 v0.1 阻塞前置条件 | 按需用于新引擎/模型旁路评估 |
 | **D. 东西向/K8s** | Ingress 插件或 Sidecar 形态 | 覆盖内部 API | 资源开销大 | 远期评估 |
 | **C+. 镜像 + 联动封禁** | 旁路镜像流量，高置信度威胁 API 下发至现网 LB/CDN/高防阻断 | 零串联风险，不动现网 VIP | 无法拦截首包攻击 | 极老旧不可动核心链路 |
-| **E. 存量网关外置鉴权** | 现有 Nginx/Envoy/HAProxy 通过 `auth_request`/`ext_authz`/SPOE 调用 TWAF | 无需替换深度定制网关 | 多一次本地 RPC（需设 3~5ms Fail-Open） | 网关不可迁场景 |
+| **E. 存量网关外置鉴权** | 现有 Nginx/Envoy/HAProxy 通过 `auth_request`/`ext_authz`/SPOE 调用 HXWAF | 无需替换深度定制网关 | 多一次本地 RPC（需设 3~5ms Fail-Open） | 网关不可迁场景 |
 | **F. 混合 VIP L4 分流** | 首包嗅探 SNI/协议魔数，非 HTTP 或直通域名 L4 零拷贝透传 | 同 VIP 兼容私有协议/硬绑 mTLS | 透传流量不做 L7 检测 | 混合协议老 VIP |
 
 > 模式 C+、E、F 及存量商业/开源 WAF 并存迁移细节见 [遗留与复杂部署适配指南](LEGACY_ADAPTATION.md)。
@@ -48,10 +48,10 @@ flowchart LR
 > 本项目已确认主流流量前置有 CDN（见 [ADR-0008](adr/0008-cdn-fronted-architecture.md)）。
 
 - **源站隐身（Origin Cloaking，防绕过直打）**：CDN 加速域名默认仅放行来自**受信 CDN 回源 CIDR**（或回源 mTLS / 签名头）的连接，拒绝攻击者扫描源站 VIP 绕过 CDN 直接发起攻击；回源 CIDR 支持定时同步与"先扩后缩"平滑更新。
-- **利用 CDN 回源池做零风险真实流量切流**：在 CDN 控制台将 TWAF VIP 作为**小权重灰度源（0.1% → 1% → 10%）**加入回源源站池，开启 CDN 被动/主动健康检查与 5xx/超时重试切源，实现异常秒级自动切回旧链路。
+- **利用 CDN 回源池做零风险真实流量切流**：在 CDN 控制台将 HXWAF VIP 作为**小权重灰度源（0.1% → 1% → 10%）**加入回源源站池，开启 CDN 被动/主动健康检查与 5xx/超时重试切源，实现异常秒级自动切回旧链路。
 - **真实客户端 IP**：**禁止全局盲信单一头**；必须按 CDN 厂商配置绑定回源 CIDR 的受信跳策略，从右向左逐跳剥离受信代理 IP（[遗留适配 §4.1](LEGACY_ADAPTATION.md#41-多-cdn-并存下的真实-ip-与指纹提取)）。
-- **指纹协同（`JA4H` 原生 + `JA4` 透传）**：默认启用剔除 CDN 注入头后的归一化 **`JA4H`**；同时推动 CDN 边缘通过受信回源头透传客户端原始 TLS **`JA4`**；少量高敏直连域由 TWAF 原生采集 `JA4`/`JA4T`。
-- **重复防护分工与防误杀**：CDN WAF 负责粗粒度与容量型 DDoS 防护，TWAF 负责业务感知的精细防护；全部 CDN 回源 CIDR 必须加入 XDP **永不丢弃白名单**。
+- **指纹协同（`JA4H` 原生 + `JA4` 透传）**：默认启用剔除 CDN 注入头后的归一化 **`JA4H`**；同时推动 CDN 边缘通过受信回源头透传客户端原始 TLS **`JA4`**；少量高敏直连域由 HXWAF 原生采集 `JA4`/`JA4T`。
+- **重复防护分工与防误杀**：CDN WAF 负责粗粒度与容量型 DDoS 防护，HXWAF 负责业务感知的精细防护；全部 CDN 回源 CIDR 必须加入 XDP **永不丢弃白名单**。
 
 ---
 
@@ -131,13 +131,13 @@ flowchart TB
 
 | 进程（systemd 单元） | 职责 | 权限 |
 | :--- | :--- | :--- |
-| `twaf-proxy` | 主数据面（Pingora） | 非 root，`CAP_NET_BIND_SERVICE` |
-| `twaf-quic`（v0.6+） | HTTP/3 终止，转交 `twaf-proxy` | 非 root |
-| `twaf-ebpf-agent`（v0.6+） | XDP/TC 程序与 Map 管理 | `CAP_BPF`、`CAP_NET_ADMIN` |
-| `twaf-collector` | 日志/事件缓冲、脱敏、转发（Vector/OTel） | 非 root |
+| `hxwaf-proxy` | 主数据面（Pingora） | 非 root，`CAP_NET_BIND_SERVICE` |
+| `hxwaf-quic`（v0.6+） | HTTP/3 终止，转交 `hxwaf-proxy` | 非 root |
+| `hxwaf-ebpf-agent`（v0.6+） | XDP/TC 程序与 Map 管理 | `CAP_BPF`、`CAP_NET_ADMIN` |
+| `hxwaf-collector` | 日志/事件缓冲、脱敏、转发（Vector/OTel） | 非 root |
 
 **无损升级与进程托管**：
-- `twaf-proxy` 采用 Pingora 的优雅升级机制：通过管理命令触发新进程启动并通过 Unix Socket 接管监听 FD，旧进程先发送 HTTP/2 `GOAWAY`、停止 `accept` 并按分级超时排空存量连接，期间零连接重置。
+- `hxwaf-proxy` 采用 Pingora 的优雅升级机制：通过管理命令触发新进程启动并通过 Unix Socket 接管监听 FD，旧进程先发送 HTTP/2 `GOAWAY`、停止 `accept` 并按分级超时排空存量连接，期间零连接重置。
 - **systemd 托管规范**：systemd 单元须配置为兼容 Pingora 热替换的托管模型（通过包装守护进程/PID 文件更新与 `KillMode=process` 或独立升级服务），防止旧主进程退出时触发 systemd 杀光同 cgroup 内的接管新进程。
 
 ---
@@ -204,7 +204,7 @@ flowchart LR
 ## 11. 业务接入流程
 
 1. **评估与拓扑建档**：梳理域名（含是否单域名多业务共用路径）、协议（H1.0/H2/WebSocket/gRPC/SSE）、遗留字符集（GBK/GB18030）、前置 CDN/SNAT 情况、以及现有商业/开源 WAF 共存关系。
-2. **旁路观察 / 规则迁移**（可选）：镜像流量至 Shadow 集群 3~7 天，使用 `twaf-migrate` 迁移旧 WAF 规则并验证差异，生成误报基线与 `BackendProfile` / `CompatProfile` 建议。
+2. **旁路观察 / 规则迁移**（可选）：镜像流量至 Shadow 集群 3~7 天，使用 `hxwaf-migrate` 迁移旧 WAF 规则并验证差异，生成误报基线与 `BackendProfile` / `CompatProfile` 建议。
 3. **真实流量小权重透明接入**：在 CDN 回源源站池（或 DNS/VIP，巨型域名按 Path Prefix）按权重 **0.1% → 1% → 10% → 50% → 100%** 切换，全程策略为 `shadow`，开启 CDN 回源失败自动切回旧源站；不可动 VIP 场景采用模式 C+ 或模式 E。
 4. **观察期**：至少 7 天 Shadow，完成豁免与兼容开关调优。
 5. **逐步拦截**：按规则组从高置信度到低置信度切换 `enforce`；若与存量 WAF 并存，逐步收拢旧 WAF 规则避免双重误报。

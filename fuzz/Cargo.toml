@@ -1,5 +1,5 @@
 [package]
-name = "twaf-fuzz"
+name = "hxwaf-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"
@@ -9,8 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-twaf-core = { path = "../crates/twaf-core" }
-twaf-normalize = { path = "../crates/twaf-normalize" }
+hxwaf-core = { path = "../crates/hxwaf-core" }
+hxwaf-normalize = { path = "../crates/hxwaf-normalize" }
 
 [[bin]]
 name = "http_normalize"

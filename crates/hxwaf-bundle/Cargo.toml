@@ -1,0 +1,19 @@
+[package]
+name = "hxwaf-bundle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+boring.workspace = true
+hex.workspace = true
+ipnet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+hxwaf-config = { path = "../hxwaf-config" }
+hxwaf-dsl = { path = "../hxwaf-dsl" }
+
+[dev-dependencies]
+hxwaf-core = { path = "../hxwaf-core" }

@@ -1,4 +1,4 @@
-# TWAF 验证与测试方案及实施计划
+# HXWAF 验证与测试方案及实施计划
 
 > 状态：草案 v0.1 ｜ 更新：2026-12-05 ｜ 适用版本：M0 ~ v1.0
 > 关联文档：[技术架构](TECHNICAL_ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [遗留适配](LEGACY_ADAPTATION.md) · [运维手册](OPERATIONS.md) · [路线图](ROADMAP.md)
@@ -41,14 +41,14 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-    GEN["压测发生器集群<br/>wrk2 / Nighthawk / h2load / TRex"] -->|"25/100GbE 物理直连"| DUT["被测节点（DUT）<br/>TWAF / 对照组 Nginx·Envoy"]
+    GEN["压测发生器集群<br/>wrk2 / Nighthawk / h2load / TRex"] -->|"25/100GbE 物理直连"| DUT["被测节点（DUT）<br/>HXWAF / 对照组 Nginx·Envoy"]
     DUT -->|"25/100GbE 物理直连"| MOCK["确定性 Mock 上游集群<br/>可配状态码/固定延迟/Echo/流式 SSE"]
 ```
 
-- **硬件锁定**：固定 BIOS 电源策略、CPU `performance` 调频、关闭超线程抖动干扰或固定绑核、记录内核版本与 NIC 固件；同台机器先后运行 **Nginx 对照基线** 与 **TWAF**，消除硬件代差偏差。
+- **硬件锁定**：固定 BIOS 电源策略、CPU `performance` 调频、关闭超线程抖动干扰或固定绑核、记录内核版本与 NIC 固件；同台机器先后运行 **Nginx 对照基线** 与 **HXWAF**，消除硬件代差偏差。
 - **`x86-64-v2` 降级基线床**：通过老型号服务器或 QEMU/KVM CPU 特性掩码（屏蔽 `AVX2`/`AVX-512`）构建独立回归节点，专门验证纯 Rust 匹配后端的性能与功能一致性。
 
-### 2.2 原始字节录制与无副作用回放平台（`twaf-replay`）
+### 2.2 原始字节录制与无副作用回放平台（`hxwaf-replay`）
 
 1. **原始报文保真格式**：采用带元信息头的长度前缀原始 HTTP 帧（或扩展 WARC 格式），完整保留非标准字节序、GBK 编码串、同名重复 Header、原始 Header 大小写与排列顺序（供 JA4H 验证）。
 2. **保格式脱敏（Format-Preserving Sanitization）**：节点侧抓取样本落盘前，对 Cookie、Authorization、手机号、身份证号执行**保长度、保字符集类型的确定性哈希替换**——既满足隐私合规，又不破坏参数结构、长度及规则匹配语义（避免简单替换为 `***` 造成失真）。
@@ -61,7 +61,7 @@ flowchart LR
 
 通过容器编排维护一套标准后端参照系，每个后端暴露统一的"解析结果回显接口"（返回其实际解析出的 Path、Query 字典、Form/JSON/Multipart 字段树及 Header 视图）：
 - **覆盖栈**：Nginx + Go (`net/http`)、Tomcat + Spring Boot、Apache + PHP-FPM、IIS/ASP.NET 兼容栈（或 Mono/Kestrel 参照配置）、Node.js (Express/Fastify)。
-- **用途**：自动验证 `twaf-normalize` 在绑定对应 `BackendProfile` 时，对边缘歧义报文的解析结果与真实后端 **100% 一致**。
+- **用途**：自动验证 `hxwaf-normalize` 在绑定对应 `BackendProfile` 时，对边缘歧义报文的解析结果与真实后端 **100% 一致**。
 
 ### 2.4 复杂网络与遗留拓扑仿真沙箱（Legacy Topology Lab）
 
@@ -77,10 +77,10 @@ flowchart LR
 | 测试专项 | 目标范围 | 工具链 | 准入门禁 |
 | :--- | :--- | :--- | :--- |
 | **单元与属性测试** | DSL 类型推导、成本估算、GCRA 时间窗、XFF 右起剥离、LKG 状态机、配额重算 | `cargo test`、`proptest` | 核心逻辑行覆盖率 ≥ 85%，分支边界属性 100% 覆盖 |
-| **FFI 内存安全检查** | `twaf-match`（Vectorscan 封装与线程 `scratch`）、BoringSSL ClientHello 回调 | `ASan`、`LSan`、`UBSan` | 100 万次跨线程并发扫描 + 热切换 0 越界、0 泄漏 |
-| **纯 Rust 未定义行为与并发检验** | `twaf-core`、无锁环形队列、`ArcSwap` 切换、分片限流原子操作 | `Miri`、`loom` | 全排列线程交错下 0 数据竞争、0 悬垂引用、0 死锁 |
+| **FFI 内存安全检查** | `hxwaf-match`（Vectorscan 封装与线程 `scratch`）、BoringSSL ClientHello 回调 | `ASan`、`LSan`、`UBSan` | 100 万次跨线程并发扫描 + 热切换 0 越界、0 泄漏 |
+| **纯 Rust 未定义行为与并发检验** | `hxwaf-core`、无锁环形队列、`ArcSwap` 切换、分片限流原子操作 | `Miri`、`loom` | 全排列线程交错下 0 数据竞争、0 悬垂引用、0 死锁 |
 | **持续模糊测试（Fuzzing）** | HTTP/1.x·H2 解析、递归解码（URL/HTML/Unicode/GB18030）、JSON/Form/Multipart/XML 有界解析、SQLi/XSS/RCE 词法语法器、DSL 编译器、PROXY v1/v2、UDS 元数据信封、XDP 包解析器 | `cargo-fuzz`（LibFuzzer + AFL++ 词典） | PR 跑 5~10min 回归语料；Nightly 跑 4~8h；**0 panic、0 OOM、单输入耗时 ≤ 3ms** |
-| **多后端差分测试** | 路径穿越变种、`;` 矩阵参数、`\` 分隔符、`%2f`/`%u0027`、GBK 宽字节（`%df%27`）、HPP 同名重复参数、Content-Type 嗅探冲突 | 自研差分驱动器 + 多后端靶场 | 发现任何"后端可解析出恶意载荷而 TWAF 未同构提取"的差异即视为 **P0 绕过缺陷** |
+| **多后端差分测试** | 路径穿越变种、`;` 矩阵参数、`\` 分隔符、`%2f`/`%u0027`、GBK 宽字节（`%df%27`）、HPP 同名重复参数、Content-Type 嗅探冲突 | 自研差分驱动器 + 多后端靶场 | 发现任何"后端可解析出恶意载荷而 HXWAF 未同构提取"的差异即视为 **P0 绕过缺陷** |
 
 ---
 
@@ -133,7 +133,7 @@ flowchart LR
 在持续 70% 目标容量混合负载下连续运行 168 小时，并由自动化脚本周期性叠加真实运维动作：
 - **每 15 分钟**：推送一次新签名策略包（触发后台编译/加载与 `ArcSwap` 切换）；
 - **每 5 分钟**：通过动态名单通道增删 10,000 条短期 IP/指纹记录；
-- **每 12 小时**：触发一次 `twaf-proxy` 优雅二进制热升级（FD 接管 + H2 `GOAWAY` 排空）；
+- **每 12 小时**：触发一次 `hxwaf-proxy` 优雅二进制热升级（FD 接管 + H2 `GOAWAY` 排空）；
 - **准出红线**：168 小时内 **0 崩溃、0 请求连接重置**；RSS 内存线性回归斜率在最后 120 小时内趋近于 0（无内存缓慢泄漏）；热切换与热升级瞬间的 1 秒窗口 P99 抖动 ≤ 常态 2 倍。
 
 ### 5.3 过载分级滞回曲线测试
@@ -148,13 +148,13 @@ flowchart LR
 
 | 验证项 | 测试方法与对抗用例 | 通过标准 |
 | :--- | :--- | :--- |
-| **4 级运行环境自适应** | 在 Kernel 6.6（Full）、4.18（VM）、非特权 Pod（K8s）、CentOS 7 Kernel 3.10 + 无 AVX2 CPU（Legacy）上启动同一发布包 | 自动识别 `twaf_runtime_profile`、优雅回退纯 Rust 匹配并上报 `twaf_feature_degraded`，零启动失败 |
+| **4 级运行环境自适应** | 在 Kernel 6.6（Full）、4.18（VM）、非特权 Pod（K8s）、CentOS 7 Kernel 3.10 + 无 AVX2 CPU（Legacy）上启动同一发布包 | 自动识别 `hxwaf_runtime_profile`、优雅回退纯 Rust 匹配并上报 `hxwaf_feature_degraded`，零启动失败 |
 | **多 CDN / XFF 伪造对抗** | 模拟客户端直连或经 CDN-A 接入，同时在请求头伪造 `X-Forwarded-For: 1.2.3.4`、`Ali-CDN-Real-IP`、`CF-Connecting-IP` 及未授权 PROXY v2 头 | 100% 忽略非匹配 CIDR 的专有头与伪造跳，未授权 PROXY 头直接断连，真实 IP 提取零绕过 |
 | **XDP Never-Drop 防误杀红线** | 在自动化测试中故意向动态名单与热点下沉接口注入 L4 LB SNAT IP、CDN 回源网段、网关 IP | 用户态与 eBPF 内核态双重拦截并产生 P2 告警，基础设施流量 **0 丢包** |
-| **镜像模式（C1 vs C2）边界验证** | ① 验证 Nginx `mirror`/Envoy `request_mirror`（Mode C1）在 TWAF 故意注入 500ms 延迟或宕机时对主路的影响；② 验证明文网段流量重组回放（Mode C2） | Mode C1 故障或慢速时**主路业务 0 报错、P99 零升高**；清晰区分加密侧不可被动解密边界 |
-| **Mode E（外置鉴权）与 Mode F（L4 分流）** | ① Mode E 模拟 `kill -9 twaf-proxy` 与网络丢包；② Mode F 同端口并发发送 HTTPS、透传 SNI 域名与自定义二进制 TCP 协议 | Mode E 在 3~5ms 内由存量网关自动 Fail-Open；Mode F 私有协议与透传域名字节级零篡改连通 |
+| **镜像模式（C1 vs C2）边界验证** | ① 验证 Nginx `mirror`/Envoy `request_mirror`（Mode C1）在 HXWAF 故意注入 500ms 延迟或宕机时对主路的影响；② 验证明文网段流量重组回放（Mode C2） | Mode C1 故障或慢速时**主路业务 0 报错、P99 零升高**；清晰区分加密侧不可被动解密边界 |
+| **Mode E（外置鉴权）与 Mode F（L4 分流）** | ① Mode E 模拟 `kill -9 hxwaf-proxy` 与网络丢包；② Mode F 同端口并发发送 HTTPS、透传 SNI 域名与自定义二进制 TCP 协议 | Mode E 在 3~5ms 内由存量网关自动 Fail-Open；Mode F 私有协议与透传域名字节级零篡改连通 |
 | **遗留编码、协议与有状态兼容** | 测试下划线 Header、HTTP/1.0 无 Host、`GET` 带 JSON Body、GBK/GB18030 中文表单与宽字节注入、SSE 流式逐字输出、Sticky Session 会话保持 | 开启对应路由画像后正常业务 100% 正常交互、SSE 首字与逐帧无缓冲卡顿、宽字节注入 100% 检出 |
-| **存量 WAF 规则迁移对账** | 将存量 ModSecurity / Nginx Lua / 商业 WAF 规则经 `twaf-migrate` 转译后，用 100 万生产请求做双引擎离线比对 | 输出差异报告；高危攻击样本零漏报回退，人工确认误报不高于原 WAF |
+| **存量 WAF 规则迁移对账** | 将存量 ModSecurity / Nginx Lua / 商业 WAF 规则经 `hxwaf-migrate` 转译后，用 100 万生产请求做双引擎离线比对 | 输出差异报告；高危攻击样本零漏报回退，人工确认误报不高于原 WAF |
 
 ---
 
@@ -165,13 +165,13 @@ flowchart LR
 | 编号 | 故障注入场景 | 注入手段 | 预期系统行为与验收标准 |
 | :--- | :--- | :--- | :--- |
 | **C-01** | **毒策略包（Poison Bundle）** | 分别注入：① 签名错误包；② 高一版本未知 Schema 包；③ 将 `GET /` 全拦的自检失败包 | 100% 在切换前被 `Config Agent` 拒绝，继续运行旧版策略，5s 内触发 `bundle_reject` 告警 |
-| **C-02** | **控制面 + KMS + 对象存储全断 + 节点重启** | `iptables` 阻断控制面/KMS/对象存储 24h，期间执行 `systemctl restart twaf-proxy` | 依靠本地 LKG 与节点 KEK/TPM 加密密钥缓存**在 3s 内正常拉起**，HTTPS 握手与存量拦截规则 100% 正常 |
+| **C-02** | **控制面 + KMS + 对象存储全断 + 节点重启** | `iptables` 阻断控制面/KMS/对象存储 24h，期间执行 `systemctl restart hxwaf-proxy` | 依靠本地 LKG 与节点 KEK/TPM 加密密钥缓存**在 3s 内正常拉起**，HTTPS 握手与存量拦截规则 100% 正常 |
 | **C-03** | **单检测器 Panic 与死循环熔断** | 通过故障开关触发测试 Detector 抛出 `panic!` 或超时 | `catch_unwind` 隔离异常，当前请求按路由策略处理，进程不崩；连续异常达阈值自动熔断该 Detector 并告警 |
-| **C-04** | **遥测与磁盘背压故障** | 停止 Kafka/ClickHouse，限制 `twaf-collector` 吞吐并写满临时日志分区 | L2 采样日志自动丢弃并累加 `twaf_telemetry_dropped_total`，L1 走有界溢出环；主路转发 P99 增幅 ≤ 5% |
+| **C-04** | **遥测与磁盘背压故障** | 停止 Kafka/ClickHouse，限制 `hxwaf-collector` 吞吐并写满临时日志分区 | L2 采样日志自动丢弃并累加 `hxwaf_telemetry_dropped_total`，L1 走有界溢出环；主路转发 P99 增幅 ≤ 5% |
 | **C-05** | **单租户上游雪崩（吵闹邻居隔离）** | 将租户 A 的上游设为挂死 30s 超时或全 502，同时压入高并发请求 | 租户 A 上游连接池限额与熔断生效（快速返回 502/503），**同节点租户 B 的成功率与 P99 零受影响** |
 | **C-06** | **金丝雀拦截率突增自动回滚** | 在金丝雀 Cell 下发一条命中率异常偏高（如拦截 5% 正常流量）但通过基础自检的规则 | Rollout Controller 的 ACA 在 1~2 分钟内识别拦截率偏离基线 > 3σ，自动中止波次并秒级回滚金丝雀策略包 |
-| **C-07** | **控制面失联下的 Break-Glass 逃生** | 阻断控制面网络，模拟某租户突发严重误报 | 通过堡垒机执行 `twafctl killswitch --scope tenant:X --mode shadow`，本机秒级生效并留存本地审计记录 |
-| **C-08** | **整可用区（AZ）掉线演练** | 在 L4/GSLB 摘除一整个 AZ 的全部 TWAF 节点 | 流量平滑切至剩余 AZ，剩余节点负载处于安全水位（< 80%），无级联过载与连接雪崩 |
+| **C-07** | **控制面失联下的 Break-Glass 逃生** | 阻断控制面网络，模拟某租户突发严重误报 | 通过堡垒机执行 `hxwafctl killswitch --scope tenant:X --mode shadow`，本机秒级生效并留存本地审计记录 |
+| **C-08** | **整可用区（AZ）掉线演练** | 在 L4/GSLB 摘除一整个 AZ 的全部 HXWAF 节点 | 流量平滑切至剩余 AZ，剩余节点负载处于安全水位（< 80%），无级联过载与连接雪崩 |
 
 ---
 
@@ -187,8 +187,8 @@ flowchart LR
     G4 --> G5["关卡 5：分波次放量<br/>10% → 25% → 50% → 100%"]
 ```
 
-1. **关卡 1（预发回放与长稳门禁）**：在三机压测床完成 168h（补丁 24h）烤机，并运行 `twaf-replay` 回放最近 7 天抽样的百万级真实请求 + 四大标准评测集，确保进入生产前零崩溃、零泄漏。
-2. **关卡 2（生产微流探针，对齐"真实流量验证 + 前置 CDN"决策）**：在 CDN 回源源站池将 TWAF VIP 设为 **0.1% 权重灰度源**（全策略 `shadow` / 透明透传，开启 CDN 回源失败秒级自动切回旧源站；若现网网关具备条件可同步开启 Mode C1 L7 镜像辅助对比），持续运行 24~72 小时验证真实公网长尾报文兼容性。
+1. **关卡 1（预发回放与长稳门禁）**：在三机压测床完成 168h（补丁 24h）烤机，并运行 `hxwaf-replay` 回放最近 7 天抽样的百万级真实请求 + 四大标准评测集，确保进入生产前零崩溃、零泄漏。
+2. **关卡 2（生产微流探针，对齐"真实流量验证 + 前置 CDN"决策）**：在 CDN 回源源站池将 HXWAF VIP 设为 **0.1% 权重灰度源**（全策略 `shadow` / 透明透传，开启 CDN 回源失败秒级自动切回旧源站；若现网网关具备条件可同步开启 Mode C1 L7 镜像辅助对比），持续运行 24~72 小时验证真实公网长尾报文兼容性。
 3. **关卡 3（金丝雀 Cell 1% 串联 Shadow）**：提升至约 1% 真实在线流量，全策略设为 `shadow`。核对：**Δ5xx ≤ 0.001%、P99 延迟达标、Origin Cloaking 无误拦正常 CDN 回源**，并完成待开启规则的分层抽样人工审计（Precision ≥ 99.5%）。
 4. **关卡 4（金丝雀 Enforce + ACA 对照）**：开启拦截动作，ACA 自动对比金丝雀 Cell 与同 AZ 对照组 Cell 的错误率、尾延迟、拦截率及业务核心转化指标，持续观察至少 2 小时（新业务首次接入需经过 ≥ 7 天观察调优）。
 5. **关卡 5（分波次放量与逃生确认）**：按 `10% → 25% → 50% → 100%` 推进，波次间设置自动冷却观察期；每个大版本首次放量前，必须在金丝雀 Cell 实操验证一次 **回滚与 Kill-Switch**。
@@ -201,11 +201,11 @@ flowchart LR
 
 | 阶段/版本 | 本版交付的测试工具与设施 | 必跑核心验证项 | 准出硬门禁（Go / No-Go） |
 | :--- | :--- | :--- | :--- |
-| **M0 工程基座** | 三机隔离压测床 + Nginx 基线；`cargo-fuzz`/ASan/Miri/`loom` CI；`twaf-replay` 原始字节录制/回放原型；规则单测运行器 | CI 全链路演练、首批 HTTP 解析 Fuzz、回放闭环冒烟 | CI 门禁全绿；Nginx 基线归档；Fuzz 连续 24h 0 crash |
+| **M0 工程基座** | 三机隔离压测床 + Nginx 基线；`cargo-fuzz`/ASan/Miri/`loom` CI；`hxwaf-replay` 原始字节录制/回放原型；规则单测运行器 | CI 全链路演练、首批 HTTP 解析 Fuzz、回放闭环冒烟 | CI 门禁全绿；Nginx 基线归档；Fuzz 连续 24h 0 crash |
 | **v0.1 透明代理** | Profile A/B-0/C/E 压测套件；Origin Cloaking 与多 CDN XFF 测试集；H2 DoS & 走私测试集；168h 烤机与优雅升级验证脚本 | 预发 168h 烤机、CDN 回源池 0.1%→1% 真实流量接入与故障自动回切演练、非 CDN 直打阻断测试、H2 攻击、systemd 热升级、`/readyz` 防雪崩测试 | Profile A/B-0 ≥ Nginx 100% 且新增 P99 ≤ 0.5ms；168h 零泄漏；Origin Cloaking 100% 阻断直打；热升级 0 断连 |
 | **v0.2 准入与分发** | 毒策略包注入套件（C-01）；GitOps 热切换并发压测；多租户 `Host+Path` 隔离测试；Mode C+/E/F 仿真沙箱 | 1~2 业务 48h Shadow 对账、秒级紧急封禁演练、Kill-Switch 实操、毒策略包拦截测试、离线 LKG 重启（C-02） | 单节点切换 ≤ 1s 零重置；毒包 100% 拒绝；紧急封禁 ≤ 30s 生效 |
 | **v0.3 限流与特征** | 百万样本离线回放回归流水线；随机键洪泛与多 CDN 散列模拟压测器；过载滞回升降级脚本；`x86-64-v2` QEMU 回归节点 | 全量规则回放与 Shadow 分层抽样审计、5× CC 压测、**多 CDN 回源节点散列场景热点限流跨节点快通收敛验证**、L0~L3 滞回曲线测试 | 待开规则 Precision ≥ 99.5%；限流新增 P99 ≤ 0.2ms；跨节点热点收敛 ≤ 3s；随机键内存恒定 |
-| **v0.4 语义检测** | 多后端解析差分靶场（Nginx/Tomcat/IIS/PHP/Node/Go）；GoTestWAF/FTW 自动评测；协作式预算 `max_poll_duration` 探针；`twaf-migrate` 对账器 | 多后端 HPP/宽字节/编码差分测试、v0.3 vs v0.4 回放对比、最坏载荷防卡死测试、旧 WAF 规则迁移对账 | 多后端差分高危不一致 = 0；误报较纯特征下降 ≥ 50%；单次 `poll` ≤ 3ms；Profile B 新增 P99 ≤ 2ms |
+| **v0.4 语义检测** | 多后端解析差分靶场（Nginx/Tomcat/IIS/PHP/Node/Go）；GoTestWAF/FTW 自动评测；协作式预算 `max_poll_duration` 探针；`hxwaf-migrate` 对账器 | 多后端 HPP/宽字节/编码差分测试、v0.3 vs v0.4 回放对比、最坏载荷防卡死测试、旧 WAF 规则迁移对账 | 多后端差分高危不一致 = 0；误报较纯特征下降 ≥ 50%；单次 `poll` ≤ 3ms；Profile B 新增 P99 ≤ 2ms |
 | **v0.5 控制面** | ACA 金丝雀自动故障注入套件（C-06）；多租户吵闹邻居测试（C-05）；全链路混沌脚本（C-02~C-07） | 控制面 + KMS 断网 24h 演练、毒规则 ACA 自动回滚演练、0day 虚拟补丁 5 分钟全流程计时红蓝演练 | 虚拟补丁 ≤ 5min 上金丝雀；ACA 100% 触发自动回滚；紧急名单收敛 P99 ≤ 10s |
 | **v0.6 内核与 H3** | TRex/pktgen 高 PPS 发包床（Profile F）；XDP Never-Drop 红线测试器；IPIP/GRE/VLAN 隧道包测试集；UDS 信封防伪造测试 | XDP `PASS` 计数对账后切 `DROP`、故意下发 LB/CDN IP 封禁测试、500万+ PPS 洪水压测、QUIC NAT 重绑定测试 | 单核 XDP ≥ 500万 PPS；基础设施误丢包 = 0；攻击期正常 P99 无显著波动；H3 新增 P99 ≤ 1ms |
 | **v0.7 Bot 管理** | 多内核真实浏览器农场（Playwright）vs 伪造指纹爬虫对抗床；CDN 头注入模拟器；Web Bot Auth 签名/重放测试集 | 登录/领券接口指纹观测、**跨不同 CDN 回源节点 `JA4H` 归一化恒定性验证**、UA vs 透传 `JA4`/`JA4H` 跨层不一致检出测试、客户端差异化挑战测试 | 正常用户误伤 ≤ 0.001%；代理池爬虫拦截 ≥ 90%；跨 CDN 节点同客户端 `JA4H` 一致率 100%；API 端 0 次误返 HTML 挑战页 |

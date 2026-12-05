@@ -911,6 +911,133 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
+name = "hxwaf-bundle"
+version = "0.2.0-dev"
+dependencies = [
+ "base64",
+ "boring",
+ "hex",
+ "hxwaf-config",
+ "hxwaf-core",
+ "hxwaf-dsl",
+ "ipnet",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "hxwaf-config"
+version = "0.2.0-dev"
+dependencies = [
+ "hxwaf-core",
+ "ipnet",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "hxwaf-core"
+version = "0.2.0-dev"
+dependencies = [
+ "proptest",
+ "serde",
+]
+
+[[package]]
+name = "hxwaf-dsl"
+version = "0.2.0-dev"
+dependencies = [
+ "hxwaf-core",
+ "ipnet",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "hxwaf-engine"
+version = "0.2.0-dev"
+dependencies = [
+ "hxwaf-core",
+]
+
+[[package]]
+name = "hxwaf-match"
+version = "0.2.0-dev"
+dependencies = [
+ "hxwaf-core",
+]
+
+[[package]]
+name = "hxwaf-normalize"
+version = "0.2.0-dev"
+dependencies = [
+ "hxwaf-core",
+ "thiserror",
+]
+
+[[package]]
+name = "hxwaf-proxy"
+version = "0.2.0-dev"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "bytes",
+ "clap",
+ "hxwaf-bundle",
+ "hxwaf-config",
+ "hxwaf-core",
+ "hxwaf-dsl",
+ "hxwaf-normalize",
+ "hxwaf-telemetry",
+ "pingora",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "hxwaf-replay"
+version = "0.2.0-dev"
+dependencies = [
+ "clap",
+ "hxwaf-telemetry",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "hxwaf-rule-test"
+version = "0.2.0-dev"
+dependencies = [
+ "clap",
+ "hxwaf-dsl",
+ "serde_json",
+]
+
+[[package]]
+name = "hxwaf-telemetry"
+version = "0.2.0-dev"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "hxwafctl"
+version = "0.2.0-dev"
+dependencies = [
+ "clap",
+ "hxwaf-bundle",
+ "hxwaf-dsl",
+ "serde_json",
+]
+
+[[package]]
 name = "indexmap"
 version = "1.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2133,133 +2260,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
-]
-
-[[package]]
-name = "twaf-bundle"
-version = "0.2.0-dev"
-dependencies = [
- "base64",
- "boring",
- "hex",
- "ipnet",
- "serde",
- "serde_json",
- "thiserror",
- "twaf-config",
- "twaf-core",
- "twaf-dsl",
-]
-
-[[package]]
-name = "twaf-config"
-version = "0.2.0-dev"
-dependencies = [
- "ipnet",
- "serde",
- "serde_json",
- "thiserror",
- "toml",
- "twaf-core",
-]
-
-[[package]]
-name = "twaf-core"
-version = "0.2.0-dev"
-dependencies = [
- "proptest",
- "serde",
-]
-
-[[package]]
-name = "twaf-dsl"
-version = "0.2.0-dev"
-dependencies = [
- "ipnet",
- "regex",
- "serde",
- "serde_json",
- "thiserror",
- "twaf-core",
-]
-
-[[package]]
-name = "twaf-engine"
-version = "0.2.0-dev"
-dependencies = [
- "twaf-core",
-]
-
-[[package]]
-name = "twaf-match"
-version = "0.2.0-dev"
-dependencies = [
- "twaf-core",
-]
-
-[[package]]
-name = "twaf-normalize"
-version = "0.2.0-dev"
-dependencies = [
- "thiserror",
- "twaf-core",
-]
-
-[[package]]
-name = "twaf-proxy"
-version = "0.2.0-dev"
-dependencies = [
- "arc-swap",
- "async-trait",
- "bytes",
- "clap",
- "pingora",
- "serde_json",
- "tokio",
- "twaf-bundle",
- "twaf-config",
- "twaf-core",
- "twaf-dsl",
- "twaf-normalize",
- "twaf-telemetry",
-]
-
-[[package]]
-name = "twaf-replay"
-version = "0.2.0-dev"
-dependencies = [
- "clap",
- "serde",
- "serde_json",
- "thiserror",
- "twaf-telemetry",
-]
-
-[[package]]
-name = "twaf-rule-test"
-version = "0.2.0-dev"
-dependencies = [
- "clap",
- "serde_json",
- "twaf-dsl",
-]
-
-[[package]]
-name = "twaf-telemetry"
-version = "0.2.0-dev"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "twafctl"
-version = "0.2.0-dev"
-dependencies = [
- "clap",
- "serde_json",
- "twaf-bundle",
- "twaf-dsl",
 ]
 
 [[package]]

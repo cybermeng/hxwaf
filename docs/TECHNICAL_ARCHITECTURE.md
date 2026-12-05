@@ -1,4 +1,4 @@
-# TWAF 技术架构设计
+# HXWAF 技术架构设计
 
 > 状态：草案 v0.4 ｜ 更新：2026-12-05 ｜ 适用版本：M0 ~ v1.0
 > 关联文档：[总体架构](ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [遗留适配](LEGACY_ADAPTATION.md) · [验证与测试](TESTING_AND_VALIDATION.md) · [运维手册](OPERATIONS.md) · [路线图](ROADMAP.md) · [ADR](adr/README.md) · [技术雷达](TECH_RADAR.md)
@@ -24,10 +24,10 @@
 ```mermaid
 flowchart LR
     U["用户 / 客户端 / Bot / AI Agent"] --> EDGE["CDN / 高防 / L4 负载均衡"]
-    EDGE --> DP["TWAF 数据面集群"]
+    EDGE --> DP["HXWAF 数据面集群"]
     DP --> GW["业务网关 / L7 LB"]
     GW --> APP["业务源站 / 微服务"]
-    OPS["安全运营 / SRE"] --> CP["TWAF 控制面"]
+    OPS["安全运营 / SRE"] --> CP["HXWAF 控制面"]
     CP -->|"签名策略包 / 动态名单"| DP
     DP -->|"安全事件 / 指标 / 采样日志"| AN["分析与智能面"]
     AN -->|"规则建议 / 短期处置"| CP
@@ -91,30 +91,30 @@ flowchart LR
 ## 4. 代码仓库结构（Monorepo）
 
 ```text
-twaf/
+hxwaf/
 ├── crates/                      # Rust 数据面（Cargo workspace）
-│   ├── twaf-proxy/              # 主二进制（Pingora 集成、Origin Cloaking、生命周期、Admin API）
-│   ├── twaf-core/               # 请求上下文、阶段、信号、动作、预算
-│   ├── twaf-dsl/                # 规则 DSL：解析、类型检查、编译至 IR（同时供 Go 控制面调用）
-│   ├── twaf-engine/             # IR 执行器、规则集组合、异常评分、豁免
-│   ├── twaf-match/              # Vectorscan 封装（FFI 隔离）、AC、regex-automata
-│   ├── twaf-normalize/          # 解码、JSON/Form/Multipart/XML 有界解析、后端画像
-│   ├── twaf-detect/             # 语义检测器（SQLi/XSS/RCE/路径穿越）
-│   ├── twaf-ratelimit/          # GCRA、键空间管理、热点跨节点快通广播
-│   ├── twaf-fingerprint/        # CDN 归一化 JA4H、透传/原生 JA4、直连 JA4T（内部默认启用 ja4plus）
-│   ├── twaf-config/             # 策略包 Schema、验签、兼容性、LKG
-│   ├── twaf-telemetry/          # 指标、事件、采样日志、Trace
-│   ├── twaf-ebpf/               # eBPF 用户态加载器（Aya）
-│   └── twaf-ebpf-prog/          # eBPF 内核程序（XDP/TC）
+│   ├── hxwaf-proxy/              # 主二进制（Pingora 集成、Origin Cloaking、生命周期、Admin API）
+│   ├── hxwaf-core/               # 请求上下文、阶段、信号、动作、预算
+│   ├── hxwaf-dsl/                # 规则 DSL：解析、类型检查、编译至 IR（同时供 Go 控制面调用）
+│   ├── hxwaf-engine/             # IR 执行器、规则集组合、异常评分、豁免
+│   ├── hxwaf-match/              # Vectorscan 封装（FFI 隔离）、AC、regex-automata
+│   ├── hxwaf-normalize/          # 解码、JSON/Form/Multipart/XML 有界解析、后端画像
+│   ├── hxwaf-detect/             # 语义检测器（SQLi/XSS/RCE/路径穿越）
+│   ├── hxwaf-ratelimit/          # GCRA、键空间管理、热点跨节点快通广播
+│   ├── hxwaf-fingerprint/        # CDN 归一化 JA4H、透传/原生 JA4、直连 JA4T（内部默认启用 ja4plus）
+│   ├── hxwaf-config/             # 策略包 Schema、验签、兼容性、LKG
+│   ├── hxwaf-telemetry/          # 指标、事件、采样日志、Trace
+│   ├── hxwaf-ebpf/               # eBPF 用户态加载器（Aya）
+│   └── hxwaf-ebpf-prog/          # eBPF 内核程序（XDP/TC）
 ├── control-plane/               # Go 控制面
 ├── proto/                       # Protobuf 契约（buf lint + breaking 检查）
 ├── rules/                       # 托管规则源码 + 每条规则的正/负样本用例
-├── tools/                       # twafctl、bench、replay、rule-test、fuzz 语料
+├── tools/                       # hxwafctl、bench、replay、rule-test、fuzz 语料
 ├── deploy/                      # systemd、Ansible、Helm、Terraform、内核调优
 └── docs/
 ```
 
-**依赖约束**：`twaf-core` 不依赖任何具体检测器；检测器、匹配器、动作均通过 trait 注册，保证新增能力不修改核心流水线。
+**依赖约束**：`hxwaf-core` 不依赖任何具体检测器；检测器、匹配器、动作均通过 trait 注册，保证新增能力不修改核心流水线。
 
 ---
 
@@ -201,7 +201,7 @@ and not ip.src in $corp_allowlist
 ### 6.2 规则模型
 
 ```yaml
-id: twaf-sqli-100231          # 全局稳定 ID，永不复用
+id: hxwaf-sqli-100231          # 全局稳定 ID，永不复用
 version: 3
 phase: request_body
 expr: 'any(http.request.args.values[*] matches "(?i)union\\s+select")'
@@ -249,7 +249,7 @@ flowchart LR
 - 签名策略包本身**平台无关**（仅包含 IR 与模式源码），避免多架构二进制库膨胀策略包体积及耦合 Vectorscan ABI 升级。
 - 控制面按 `(bundle_hash, vectorscan_abi, cpu_target)`（`x86-64-v3` / `x86-64-v4` / `aarch64`）另行发布预编译 Vectorscan 工件；数据面校验平台与签名后直接反序列化。
 - 平台不匹配或缺失预编译工件时，数据面在**后台线程**本地编译并缓存至本地磁盘，编译期间继续使用旧版本；不支持 AVX2 的老旧 `x86-64-v2` 硬件自动降级为纯 Rust 后端（`regex-automata` + Aho-Corasick）。
-- Vectorscan 通过 FFI 隔离在 `twaf-match` crate，`scratch` 空间按线程分配；纯 Rust 后端同时用于差分测试对照。
+- Vectorscan 通过 FFI 隔离在 `hxwaf-match` crate，`scratch` 空间按线程分配；纯 Rust 后端同时用于差分测试对照。
 
 ### 6.5 执行限额
 
@@ -329,7 +329,7 @@ stateDiagram-v2
 
 - 私钥存于 KMS/Vault，以节点身份（mTLS/SPIFFE）获取；为兼容"**KMS/控制面不可达时节点重启依赖 LKG 恢复**"，节点可在本地保存**经节点 KEK/TPM 硬件封装且带有限 TTL 的加密私钥缓存**（严禁明文落盘）；无本地缓存且 KMS 不可达时进入降级告警并支持配置静态加密文件包兜底。
 - 证书按 SNI 惰性加载 + LRU 缓存，支持数万张证书及非 SNI 默认证书；OCSP Stapling 后台刷新（隔离内网支持延长缓存与离线刷新）。
-- TLS Session Ticket 密钥由控制面集中轮换，同一 Cell（含 `twaf-proxy` 与 `twaf-quic`）共享，确保跨节点与跨协议会话恢复。
+- TLS Session Ticket 密钥由控制面集中轮换，同一 Cell（含 `hxwaf-proxy` 与 `hxwaf-quic`）共享，确保跨节点与跨协议会话恢复。
 - 远期评估 Keyless（私钥签名服务化）以缩小私钥暴露面。
 
 ---
@@ -388,7 +388,7 @@ stateDiagram-v2
 
 ## 12. 自身安全设计
 
-- **内存安全**：除 FFI crate（`twaf-match`、TLS）外 `#![forbid(unsafe_code)]`；FFI crate 必须有安全封装与 Miri/ASan 测试。
+- **内存安全**：除 FFI crate（`hxwaf-match`、TLS）外 `#![forbid(unsafe_code)]`；FFI crate 必须有安全封装与 Miri/ASan 测试。
 - **持续 Fuzz**：所有解析器（HTTP、JSON、Multipart、解码器、DSL）接入 `cargo-fuzz`，CI 中持续运行（ClusterFuzzLite 等）。
 - **差分测试**：HTTP 解析结果与主流后端（Nginx、Tomcat、Node、Go）差分比对，发现解析差异即为潜在绕过。
 - **供应链**：`cargo-deny`（许可证/来源）、`cargo-audit`（漏洞）、`cargo-vet`（审计）；生成 SBOM（CycloneDX）；SLSA L3 构建溯源；二进制与策略包均以 Sigstore/cosign 签名。
@@ -410,7 +410,7 @@ stateDiagram-v2
 | 安全事件 | Protobuf → Kafka；可映射 **OCSF** | 便于对接 SIEM |
 | 指标 | Prometheus / OTLP | 严格控制标签基数 |
 | Trace | W3C `traceparent` | 透传并记录 WAF 阶段 Span |
-| 本地管理 | UDS（`twafctl`） | Kill Switch、状态、配置 Dump |
+| 本地管理 | UDS（`hxwafctl`） | Kill Switch、状态、配置 Dump |
 
 ---
 
@@ -424,7 +424,7 @@ stateDiagram-v2
 | **B-0** | HTTPS 长连接，H2，4KB JSON POST，**无规则**（v0.1 透明代理基线） | `Nighthawk` / `h2load` |
 | **B** | HTTPS 长连接，H2，4KB JSON POST，托管规则集 PL1（不含响应体检测 / 含响应体检测分开统计） | `Nighthawk` / `k6` |
 | **C** | TLS 新建握手速率（ECDSA P-256，对比开启/关闭 `X25519MLKEM768`） | `h2load` / 自研 |
-| **D** | 攻击混合流量（10% 恶意、CC 突发 5×、随机限流键洪泛） | `twaf-replay` |
+| **D** | 攻击混合流量（10% 恶意、CC 突发 5×、随机限流键洪泛） | `hxwaf-replay` |
 | **E** | 大 Body（1MB~100MB 上传）、SSE 长流与慢速/协议攻击（Slowloris / H2 Rapid Reset） | 自研 |
 | **F** | HTTP/3（QUIC Frontend）与 XDP 高 PPS 洪水混合压测（v0.6+） | `TRex` / `pktgen` / `h2load` |
 

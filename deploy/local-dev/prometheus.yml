@@ -2,6 +2,6 @@ global:
   scrape_interval: 5s
 
 scrape_configs:
-  - job_name: "twaf-proxy"
+  - job_name: "hxwaf-proxy"
     static_configs:
-      - targets: ["twaf-proxy:9090"]
+      - targets: ["hxwaf-proxy:9090"]

@@ -1,8 +1,8 @@
-# TWAF 一键本地与容器化测试套件
+# HXWAF 一键本地与容器化测试套件
 
 提供两种零门槛启动方式：
-1. **本机原生一键模式（无需 Docker，macOS/Linux 开箱即用）**：自动生成自签 ECDSA 证书、编译并启动 `mock-upstream` + `twaf-proxy`（HTTP + BoringSSL HTTPS/H2 + Admin）。
-2. **Docker Compose 多 CDN 仿真模式（Linux/Docker 环境）**：完整模拟 **CDN-A（`172.28.10.0/24`）+ CDN-B（`172.28.20.0/24`）+ TWAF（Origin Cloaking）+ Mock 上游 + Prometheus** 多网段拓扑。
+1. **本机原生一键模式（无需 Docker，macOS/Linux 开箱即用）**：自动生成自签 ECDSA 证书、编译并启动 `mock-upstream` + `hxwaf-proxy`（HTTP + BoringSSL HTTPS/H2 + Admin）。
+2. **Docker Compose 多 CDN 仿真模式（Linux/Docker 环境）**：完整模拟 **CDN-A（`172.28.10.0/24`）+ CDN-B（`172.28.20.0/24`）+ HXWAF（Origin Cloaking）+ Mock 上游 + Prometheus** 多网段拓扑。
 
 ---
 
@@ -22,7 +22,7 @@
 - **HTTP 代理**：`http://127.0.0.1:18088`
 - **HTTPS / HTTP2（BoringSSL）**：`https://127.0.0.1:18443`
 - **Admin & 指标**：`http://127.0.0.1:19090/readyz` · `http://127.0.0.1:19090/metrics`
-- **异步访问日志**：`deploy/local-dev/twaf-access.log`
+- **异步访问日志**：`deploy/local-dev/hxwaf-access.log`
 
 ---
 

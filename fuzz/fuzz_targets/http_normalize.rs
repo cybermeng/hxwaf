@@ -1,8 +1,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use twaf_core::CompatProfile;
-use twaf_normalize::{bounded_percent_decode, validate_headers};
+use hxwaf_core::CompatProfile;
+use hxwaf_normalize::{bounded_percent_decode, validate_headers};
 
 fuzz_target!(|data: &[u8]| {
     let _ = bounded_percent_decode(data, 3);

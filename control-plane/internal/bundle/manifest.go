@@ -28,7 +28,7 @@ type Manifest struct {
 	Signature           string `json:"signature"`
 }
 
-// SignedBundleEnvelope mirrors twaf_bundle::SignedBundleEnvelope across Go Control Plane and Rust Data Plane.
+// SignedBundleEnvelope mirrors hxwaf_bundle::SignedBundleEnvelope across Go Control Plane and Rust Data Plane.
 type SignedBundleEnvelope struct {
 	Manifest   Manifest `json:"manifest"`
 	PayloadB64 string   `json:"payload_b64"`
@@ -43,7 +43,7 @@ func ComputeSHA256(payload []byte) string {
 // CanonicalSigningMessage builds the exact byte string signed/verified by both Go and Rust BoringSSL.
 func CanonicalSigningMessage(m Manifest) []byte {
 	return []byte(fmt.Sprintf(
-		"twaf-bundle-v1\n%d\n%d\n%s\n%s",
+		"hxwaf-bundle-v1\n%d\n%d\n%s\n%s",
 		m.Version, m.SchemaVersion, m.MinDataplaneVersion, m.ContentSHA256,
 	))
 }
@@ -57,7 +57,7 @@ func GenerateEd25519Keypair() (string, string, error) {
 	return hex.EncodeToString(priv.Seed()), hex.EncodeToString(pub), nil
 }
 
-// SignEnvelope creates a signed immutable bundle envelope verifiable by Rust twaf-bundle / twafctl.
+// SignEnvelope creates a signed immutable bundle envelope verifiable by Rust hxwaf-bundle / hxwafctl.
 func SignEnvelope(version uint64, schemaVersion uint32, minDataplane string, payload []byte, privateSeedHex string) (SignedBundleEnvelope, error) {
 	seed, err := hex.DecodeString(privateSeedHex)
 	if err != nil || len(seed) != ed25519.SeedSize {

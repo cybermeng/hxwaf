@@ -7,7 +7,7 @@ DURATION="${DURATION:-60s}"
 THREADS="${THREADS:-8}"
 CONNECTIONS="${CONNECTIONS:-256}"
 
-echo "=== TWAF Open-Loop Benchmark Harness ==="
+echo "=== HXWAF Open-Loop Benchmark Harness ==="
 echo "Target: ${TARGET_URL} | Rate: ${RATE} req/s | Duration: ${DURATION}"
 
 if command -v wrk2 >/dev/null 2>&1; then

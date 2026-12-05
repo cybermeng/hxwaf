@@ -6,7 +6,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 HTTP_URL="${HTTP_URL:-http://127.0.0.1:18088}"
 HTTPS_URL="${HTTPS_URL:-https://127.0.0.1:18443}"
 ADMIN_URL="${ADMIN_URL:-http://127.0.0.1:19090}"
-TWAFCTL_BIN="${TWAFCTL_BIN:-${REPO_ROOT}/target/debug/twafctl}"
+HXWAFCTL_BIN="${HXWAFCTL_BIN:-${REPO_ROOT}/target/debug/hxwafctl}"
 POLICY_DIR="${POLICY_DIR:-${SCRIPT_DIR}/policy}"
 
 assert_contains_icase() {
@@ -35,12 +35,12 @@ resp_http="$(curl -sS -i -H "Host: api.example.com" \
   -H "X-Forwarded-For: 1.1.1.1" \
   -H "X-Forwarded-For: 6.6.6.6, 198.51.100.88, 10.20.1.2, 127.0.0.1" \
   -H "X-Real-IP: 2.2.2.2" \
-  -H "X-TWAF-Internal-Auth: admin" \
+  -H "X-HXWAF-Internal-Auth: admin" \
   "${HTTP_URL}/v1/echo")"
 assert_contains_icase "${resp_http}" "200 OK" "http-status"
-assert_contains_icase "${resp_http}" "x-twaf-request-id:" "http-request-id-header"
+assert_contains_icase "${resp_http}" "x-hxwaf-request-id:" "http-request-id-header"
 assert_contains_icase "${resp_http}" '"x-real-ip":"198.51.100.88"' "xff-right-to-left"
-if printf '%s' "${resp_http}" | tr '[:upper:]' '[:lower:]' | grep -q "x-twaf-internal-auth"; then
+if printf '%s' "${resp_http}" | tr '[:upper:]' '[:lower:]' | grep -q "x-hxwaf-internal-auth"; then
   echo "FAIL [internal-header-strip]: spoofed internal header leaked to upstream"
   exit 1
 fi
@@ -48,7 +48,7 @@ fi
 echo "[3/13] Checking BoringSSL TLS 1.3 + HTTP/2 forwarding..."
 resp_h2="$(curl -skS -i --http2 -H "Host: api.example.com" "${HTTPS_URL}/v1/h2")"
 assert_contains_icase "${resp_h2}" "HTTP/2 200" "https-h2-status"
-assert_contains_icase "${resp_h2}" "x-twaf-request-id:" "https-h2-request-id"
+assert_contains_icase "${resp_h2}" "x-hxwaf-request-id:" "https-h2-request-id"
 
 echo "[4/13] Checking Strict compat profile rejects underscore header..."
 strict_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: strict.example.com" -H "X_Legacy: 1" "${HTTP_URL}/v1/strict")"
@@ -78,19 +78,19 @@ shadow_pass="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: api.example.com"
 echo "[8/13] Checking Mode E External Authz (/authz)..."
 authz_block="$(curl -sS -i -H "X-Original-Host: api.example.com" -H "X-Original-Method: POST" -H "X-Original-URI: /admin/users" -H "User-Agent: sqlmap/1.8" "${ADMIN_URL}/authz")"
 assert_contains_icase "${authz_block}" "403 Forbidden" "mode-e-authz-block"
-assert_contains_icase "${authz_block}" "x-twaf-decision: block" "mode-e-decision-hdr"
+assert_contains_icase "${authz_block}" "x-hxwaf-decision: block" "mode-e-decision-hdr"
 
 authz_shadow="$(curl -sS -i -H "X-Original-Host: api.example.com" -H "X-Original-Method: GET" -H "X-Original-URI: /.env" "${ADMIN_URL}/authz")"
 assert_contains_icase "${authz_shadow}" "200 OK" "mode-e-authz-shadow"
-assert_contains_icase "${authz_shadow}" "x-twaf-decision: shadow_block" "mode-e-shadow-hdr"
+assert_contains_icase "${authz_shadow}" "x-hxwaf-decision: shadow_block" "mode-e-shadow-hdr"
 
 echo "[9/13] Checking v2 signed bundle hot-swap & poison v3 bundle rejection..."
-"${TWAFCTL_BIN}" bundle sign \
+"${HXWAFCTL_BIN}" bundle sign \
   --rules-dir "${REPO_ROOT}/rules/examples" \
   --version 2 \
   --priv-key "${POLICY_DIR}/signing.priv.hex" \
   --out "${POLICY_DIR}/policy.bundle.json" >/dev/null
-reload_out="$("${TWAFCTL_BIN}" policy-reload --admin "${ADMIN_URL}")"
+reload_out="$("${HXWAFCTL_BIN}" policy-reload --admin "${ADMIN_URL}")"
 assert_contains_icase "${reload_out}" '"policy_version":2' "hot-swap-v2"
 
 # Corrupt signature in bundle file and assert reload fails while keeping v2 active.
@@ -102,45 +102,45 @@ d["manifest"]["version"] = 3
 d["manifest"]["signature"] = "ff" * 64
 p.write_text(json.dumps(d))
 '
-if "${TWAFCTL_BIN}" policy-reload --admin "${ADMIN_URL}" >/dev/null 2>&1; then
+if "${HXWAFCTL_BIN}" policy-reload --admin "${ADMIN_URL}" >/dev/null 2>&1; then
   echo "FAIL [poison-bundle]: corrupted v3 bundle unexpectedly succeeded"
   exit 1
 fi
-status_after_poison="$("${TWAFCTL_BIN}" status --admin "${ADMIN_URL}")"
+status_after_poison="$("${HXWAFCTL_BIN}" status --admin "${ADMIN_URL}")"
 assert_contains_icase "${status_after_poison}" '"policy_version":2' "poison-kept-v2"
 
-echo "[10/13] Checking emergency IP ban via twafctl + Never-Drop protection..."
-if "${TWAFCTL_BIN}" emergency-ban --admin "${ADMIN_URL}" --cidr 10.10.1.5 --ttl 60 --reason bad-test >/dev/null 2>&1; then
+echo "[10/13] Checking emergency IP ban via hxwafctl + Never-Drop protection..."
+if "${HXWAFCTL_BIN}" emergency-ban --admin "${ADMIN_URL}" --cidr 10.10.1.5 --ttl 60 --reason bad-test >/dev/null 2>&1; then
   echo "FAIL [never-drop]: emergency ban on CDN CIDR was not rejected"
   exit 1
 fi
-"${TWAFCTL_BIN}" emergency-ban --admin "${ADMIN_URL}" --cidr 198.51.100.222 --ttl 60 --reason smoke-ban >/dev/null
+"${HXWAFCTL_BIN}" emergency-ban --admin "${ADMIN_URL}" --cidr 198.51.100.222 --ttl 60 --reason smoke-ban >/dev/null
 ban_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: api.example.com" -H "X-Forwarded-For: 198.51.100.222, 127.0.0.1" "${HTTP_URL}/v1/echo")"
 [[ "${ban_code}" == "403" ]]
-"${TWAFCTL_BIN}" emergency-clear --admin "${ADMIN_URL}" >/dev/null
+"${HXWAFCTL_BIN}" emergency-clear --admin "${ADMIN_URL}" >/dev/null
 
 echo "[11/13] Checking Prometheus /metrics..."
 metrics_body="$(curl -sS "${ADMIN_URL}/metrics")"
-assert_contains_icase "${metrics_body}" "twaf_origin_cloaking_blocked_total 1" "metrics-cloaking"
-assert_contains_icase "${metrics_body}" "twaf_framing_rejected_total 1" "metrics-framing"
-assert_contains_icase "${metrics_body}" "twaf_policy_version 2" "metrics-policy-version"
-assert_contains_icase "${metrics_body}" 'twaf_policy_reloads_total{result="ok"} 1' "metrics-reload-ok"
-assert_contains_icase "${metrics_body}" 'twaf_policy_reloads_total{result="rejected"} 1' "metrics-reload-rejected"
-assert_contains_icase "${metrics_body}" "twaf_policy_blocks_total" "metrics-policy-blocks"
-assert_contains_icase "${metrics_body}" "twaf_policy_shadow_hits_total" "metrics-policy-shadow"
-assert_contains_icase "${metrics_body}" "twaf_emergency_blocks_total 1" "metrics-emergency-blocks"
+assert_contains_icase "${metrics_body}" "hxwaf_origin_cloaking_blocked_total 1" "metrics-cloaking"
+assert_contains_icase "${metrics_body}" "hxwaf_framing_rejected_total 1" "metrics-framing"
+assert_contains_icase "${metrics_body}" "hxwaf_policy_version 2" "metrics-policy-version"
+assert_contains_icase "${metrics_body}" 'hxwaf_policy_reloads_total{result="ok"} 1' "metrics-reload-ok"
+assert_contains_icase "${metrics_body}" 'hxwaf_policy_reloads_total{result="rejected"} 1' "metrics-reload-rejected"
+assert_contains_icase "${metrics_body}" "hxwaf_policy_blocks_total" "metrics-policy-blocks"
+assert_contains_icase "${metrics_body}" "hxwaf_policy_shadow_hits_total" "metrics-policy-shadow"
+assert_contains_icase "${metrics_body}" "hxwaf_emergency_blocks_total 1" "metrics-emergency-blocks"
 
-echo "[12/13] Checking graceful /admin/drain readiness toggle via twafctl..."
-"${TWAFCTL_BIN}" drain --admin "${ADMIN_URL}" --enable >/dev/null
+echo "[12/13] Checking graceful /admin/drain readiness toggle via hxwafctl..."
+"${HXWAFCTL_BIN}" drain --admin "${ADMIN_URL}" --enable >/dev/null
 drain_ready_code="$(curl -s -o /dev/null -w '%{http_code}' "${ADMIN_URL}/readyz")"
 drain_live_code="$(curl -s -o /dev/null -w '%{http_code}' "${ADMIN_URL}/livez")"
 [[ "${drain_ready_code}" == "503" && "${drain_live_code}" == "200" ]]
-"${TWAFCTL_BIN}" drain --admin "${ADMIN_URL}" --disable >/dev/null
+"${HXWAFCTL_BIN}" drain --admin "${ADMIN_URL}" --disable >/dev/null
 
-echo "[13/13] Checking live Fail-Open Kill Switch via twafctl..."
-"${TWAFCTL_BIN}" killswitch --admin "${ADMIN_URL}" --enable >/dev/null
+echo "[13/13] Checking live Fail-Open Kill Switch via hxwafctl..."
+"${HXWAFCTL_BIN}" killswitch --admin "${ADMIN_URL}" --enable >/dev/null
 fo_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: cloaked.example.com" "${HTTP_URL}/secret")"
 [[ "${fo_code}" == "200" ]]
-"${TWAFCTL_BIN}" killswitch --admin "${ADMIN_URL}" --disable >/dev/null
+"${HXWAFCTL_BIN}" killswitch --admin "${ADMIN_URL}" --disable >/dev/null
 
 echo "ALL 13 v0.2 SMOKE CHECKS PASSED!"

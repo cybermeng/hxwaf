@@ -7,15 +7,15 @@ services:
       backend_net:
         ipv4_address: 172.28.30.10
 
-  twaf-proxy:
+  hxwaf-proxy:
     build:
       context: ../..
-      dockerfile: deploy/local-dev/Dockerfile.twaf
+      dockerfile: deploy/local-dev/Dockerfile.hxwaf
     command:
       - "--config"
-      - "/etc/twaf/twaf.toml"
+      - "/etc/hxwaf/hxwaf.toml"
       - "--lkg-path"
-      - "/tmp/twaf.lkg.json"
+      - "/tmp/hxwaf.lkg.json"
     depends_on:
       - mock-upstream
     ports:
@@ -23,8 +23,8 @@ services:
       - "127.0.0.1:18443:8443" # BoringSSL HTTPS/H2 port
       - "127.0.0.1:19090:9090" # Admin /metrics /readyz (loopback-only on host)
     volumes:
-      - ./twaf.docker.toml:/etc/twaf/twaf.toml:ro
-      - ./certs:/etc/twaf/certs:ro
+      - ./hxwaf.docker.toml:/etc/hxwaf/hxwaf.toml:ro
+      - ./certs:/etc/hxwaf/certs:ro
     networks:
       cdn_a_net:
         ipv4_address: 172.28.10.100
@@ -36,7 +36,7 @@ services:
   cdn-a:
     image: nginx:1.27-alpine
     depends_on:
-      - twaf-proxy
+      - hxwaf-proxy
     ports:
       - "127.0.0.1:18101:80" # Simulated CDN-A ingress (172.28.10.0/24)
     volumes:
@@ -48,7 +48,7 @@ services:
   cdn-b:
     image: nginx:1.27-alpine
     depends_on:
-      - twaf-proxy
+      - hxwaf-proxy
     ports:
       - "127.0.0.1:18102:80" # Simulated CDN-B ingress (172.28.20.0/24)
     volumes:
@@ -60,7 +60,7 @@ services:
   prometheus:
     image: prom/prometheus:v2.54.1
     depends_on:
-      - twaf-proxy
+      - hxwaf-proxy
     ports:
       - "127.0.0.1:19091:9090" # Prometheus UI
     volumes:

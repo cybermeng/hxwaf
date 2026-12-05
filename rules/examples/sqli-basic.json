@@ -1,5 +1,5 @@
 {
-  "id": "twaf-sqli-100231",
+  "id": "hxwaf-sqli-100231",
   "version": 1,
   "phase": "P3RequestBody",
   "expr": "any(http.request.args.values[*] contains \"union select\")",

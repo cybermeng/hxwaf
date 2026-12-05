@@ -1,4 +1,4 @@
-# TWAF 运维手册（SRE & 安全运营）
+# HXWAF 运维手册（SRE & 安全运营）
 
 > 状态：草案 v0.4 ｜ 更新：2026-12-05
 > 关联文档：[技术架构](TECHNICAL_ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [遗留适配](LEGACY_ADAPTATION.md) · [验证与测试](TESTING_AND_VALIDATION.md)
@@ -25,19 +25,19 @@
 **核心指标（示例）**：
 
 ```text
-twaf_requests_total{cell, tenant_tier, action}         # action: pass|block|challenge|shadow_hit
-twaf_phase_duration_seconds_bucket{phase}               # P0~P7 阶段耗时
-twaf_rule_hits_total{ruleset, rule_group}               # 不以 rule_id 为标签；规则级明细走事件流
-twaf_overload_level{cell}                               # 0~3
-twaf_runtime_profile{profile}                           # Full|VM|K8s|Legacy
-twaf_feature_degraded{feature, reason}                  # 降级/禁用的特性（XDP/Vectorscan/PQ 等）
-twaf_bundle_version{cell}  /  twaf_bundle_age_seconds
-twaf_bundle_reject_total{reason}
-twaf_ratelimit_keys{limiter}  /  twaf_ratelimit_evictions_total
-twaf_detector_panics_total{detector}  /  twaf_detector_disabled{detector}
-twaf_upstream_pool_reuse_ratio
-twaf_telemetry_dropped_total{stream}
-twaf_tls_handshakes_total{version, group}               # group 观察 PQ 混合密钥交换占比
+hxwaf_requests_total{cell, tenant_tier, action}         # action: pass|block|challenge|shadow_hit
+hxwaf_phase_duration_seconds_bucket{phase}               # P0~P7 阶段耗时
+hxwaf_rule_hits_total{ruleset, rule_group}               # 不以 rule_id 为标签；规则级明细走事件流
+hxwaf_overload_level{cell}                               # 0~3
+hxwaf_runtime_profile{profile}                           # Full|VM|K8s|Legacy
+hxwaf_feature_degraded{feature, reason}                  # 降级/禁用的特性（XDP/Vectorscan/PQ 等）
+hxwaf_bundle_version{cell}  /  hxwaf_bundle_age_seconds
+hxwaf_bundle_reject_total{reason}
+hxwaf_ratelimit_keys{limiter}  /  hxwaf_ratelimit_evictions_total
+hxwaf_detector_panics_total{detector}  /  hxwaf_detector_disabled{detector}
+hxwaf_upstream_pool_reuse_ratio
+hxwaf_telemetry_dropped_total{stream}
+hxwaf_tls_handshakes_total{version, group}               # group 观察 PQ 混合密钥交换占比
 ```
 
 **基数纪律**：严禁以 IP、URI、User-Agent、规则 ID、租户 ID（长尾）作为 Prometheus 标签；此类维度一律进入事件流由 ClickHouse 分析。
@@ -79,11 +79,11 @@ twaf_tls_handshakes_total{version, group}               # group 观察 PQ 混合
 | :--- | :--- | :--- |
 | 全局 Fail-Open | 所有检测旁路，仅转发 | 控制面 / Break-Glass |
 | Cell 级 | 指定 Cell 旁路 | 控制面 |
-| 租户 / 域名级 | 指定租户切换为 Shadow 或旁路 | 控制面 / `twafctl` |
+| 租户 / 域名级 | 指定租户切换为 Shadow 或旁路 | 控制面 / `hxwafctl` |
 | 规则组 / 单规则 | 禁用或切 Shadow | 控制面（走紧急名单通道，≤ 10s） |
-| 检测器级 | 禁用某检测器 | 控制面 / `twafctl` |
+| 检测器级 | 禁用某检测器 | 控制面 / `hxwafctl` |
 
-**Break-Glass（控制面不可用时）**：经堡垒机批量执行 `twafctl killswitch --scope=<...>`，写入节点本地覆盖文件，优先级高于策略包；操作强制记录审计并在控制面恢复后自动对账。
+**Break-Glass（控制面不可用时）**：经堡垒机批量执行 `hxwafctl killswitch --scope=<...>`，写入节点本地覆盖文件，优先级高于策略包；操作强制记录审计并在控制面恢复后自动对账。
 
 ---
 
@@ -149,13 +149,13 @@ flowchart LR
 
 ---
 
-## 11. 运维工具 `twafctl`（规划）
+## 11. 运维工具 `hxwafctl`（规划）
 
 ```text
-twafctl status                       # 节点版本、策略包、过载级别、LKG 年龄
-twafctl explain --request-id <id>    # 还原某请求的规则命中与决策过程
-twafctl killswitch --scope tenant:<t> --mode shadow --ttl 30m
-twafctl bundle list|diff|rollback
-twafctl replay --bundle <v> --sample <dataset>   # 回放对比
-twafctl capture --tenant <t> --route <r> --ttl 1h # 开启 L3 抓取
+hxwafctl status                       # 节点版本、策略包、过载级别、LKG 年龄
+hxwafctl explain --request-id <id>    # 还原某请求的规则命中与决策过程
+hxwafctl killswitch --scope tenant:<t> --mode shadow --ttl 30m
+hxwafctl bundle list|diff|rollback
+hxwafctl replay --bundle <v> --sample <dataset>   # 回放对比
+hxwafctl capture --tenant <t> --route <r> --ttl 1h # 开启 L3 抓取
 ```

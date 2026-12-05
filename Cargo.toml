@@ -1,18 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/twaf-core",
-    "crates/twaf-dsl",
-    "crates/twaf-config",
-    "crates/twaf-normalize",
-    "crates/twaf-match",
-    "crates/twaf-engine",
-    "crates/twaf-telemetry",
-    "crates/twaf-bundle",
-    "crates/twaf-proxy",
-    "tools/twaf-replay",
-    "tools/twaf-rule-test",
-    "tools/twafctl",
+    "crates/hxwaf-core",
+    "crates/hxwaf-dsl",
+    "crates/hxwaf-config",
+    "crates/hxwaf-normalize",
+    "crates/hxwaf-match",
+    "crates/hxwaf-engine",
+    "crates/hxwaf-telemetry",
+    "crates/hxwaf-bundle",
+    "crates/hxwaf-proxy",
+    "tools/hxwaf-replay",
+    "tools/hxwaf-rule-test",
+    "tools/hxwafctl",
 ]
 exclude = ["fuzz"]
 

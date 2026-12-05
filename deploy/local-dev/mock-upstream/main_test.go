@@ -18,7 +18,7 @@ func TestMockUpstreamEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("X-TWAF-Request-ID", "req-123")
+	req.Header.Set("X-HXWAF-Request-ID", "req-123")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -34,7 +34,7 @@ func TestMockUpstreamEndpoints(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&echo); err != nil {
 		t.Fatal(err)
 	}
-	if echo.Path != "/v1/echo" || echo.Headers["x-twaf-request-id"] != "req-123" {
+	if echo.Path != "/v1/echo" || echo.Headers["x-hxwaf-request-id"] != "req-123" {
 		t.Fatalf("unexpected echo payload: %+v", echo)
 	}
 
