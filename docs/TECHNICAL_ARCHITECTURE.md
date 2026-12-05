@@ -1,7 +1,7 @@
 # TWAF 技术架构设计
 
-> 状态：草案 v0.3 ｜ 更新：2026-12-05 ｜ 适用版本：M0 ~ v1.0
-> 关联文档：[总体架构](ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [遗留适配](LEGACY_ADAPTATION.md) · [运维手册](OPERATIONS.md) · [路线图](ROADMAP.md) · [ADR](adr/README.md) · [技术雷达](TECH_RADAR.md)
+> 状态：草案 v0.4 ｜ 更新：2026-12-05 ｜ 适用版本：M0 ~ v1.0
+> 关联文档：[总体架构](ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [遗留适配](LEGACY_ADAPTATION.md) · [验证与测试](TESTING_AND_VALIDATION.md) · [运维手册](OPERATIONS.md) · [路线图](ROADMAP.md) · [ADR](adr/README.md) · [技术雷达](TECH_RADAR.md)
 
 ---
 
@@ -259,7 +259,9 @@ flowchart LR
 | 解码递归深度 | 3 层 | 停止解码 + 打标 `decode_depth_exceeded` |
 | JSON 嵌套深度 / 元素数 | 64 / 10,000 | 停止解析 + 打标 |
 | 单请求规则确认次数 | 2,000 | 剩余规则跳过 + 计数 |
-| 单请求检测 CPU 预算 | 2ms | 按路由 Fail-Open/Closed |
+| 单请求检测 CPU 预算 | 2ms（协作式步数+粗粒度时钟检查） | 按路由 Fail-Open/Closed |
+
+> **协作式预算实现红线**：Tokio 异步运行时无法用 `tokio::time::timeout` 抢占同步 CPU 计算。预算通过"**确定性输入/步数上限** + **阶段边界及每 N（如 64）次规则确认/AST 节点读取 `CLOCK_MONOTONIC_COARSE` 时钟** + **Wasmtime fuel/epoch 中断**"协同保障，并通过 `max_poll_duration ≤ 3ms` 门禁实测验证（见[验证与测试 §4.3](TESTING_AND_VALIDATION.md#43-协作式预算防卡死测试anti-stall-gate)）。
 
 ---
 
@@ -352,7 +354,7 @@ stateDiagram-v2
 
 ### 11.1 资源模型
 
-- Pingora 多线程 Tokio 运行时，热路径禁止阻塞调用；CPU 密集检测内联执行但受预算约束。
+- Pingora 多线程 Tokio 运行时，热路径禁止阻塞 I/O 调用；同步 CPU 密集检测受确定性步数上限与协作式时钟预算约束，防止单任务长时间霸占工作线程引发同核队头阻塞。
 - 内存分配器：jemalloc/mimalloc；每请求 Body 缓冲上限 + 全局内存水位线。
 - NUMA 亲和、RSS/IRQ 绑核、`SO_REUSEPORT` 分摊 accept。
 
@@ -414,16 +416,17 @@ stateDiagram-v2
 
 ## 14. 性能基准规范
 
-所有性能 SLO 必须注明 Profile 与硬件，并与同硬件 Nginx 基线对比：
+所有性能 SLO 必须注明 Profile 与硬件，使用**开环固定到达率发生器（如 `wrk2` / `Nighthawk`）**避免协调遗漏失真，并在三机物理隔离压测床上与同硬件 Nginx 基线对比（完整测试床与方法见[验证与测试 §2 & §5](TESTING_AND_VALIDATION.md#5-性能容量与长稳烤机方案l5)）：
 
 | Profile | 场景 | 工具 |
 | :--- | :--- | :--- |
-| **A** | HTTPS 长连接，H1.1，1KB GET，无规则 | `wrk2` / `h2load` |
-| **B-0** | HTTPS 长连接，H2，4KB JSON POST，**无规则**（v0.1 透明代理基线） | `h2load` / `k6` |
-| **B** | HTTPS 长连接，H2，4KB JSON POST，托管规则集 PL1（不含响应体检测 / 含响应体检测分开统计） | `h2load` / `k6` |
-| **C** | TLS 新建握手速率（ECDSA P-256，含 `X25519MLKEM768`） | `h2load` / 自研 |
-| **D** | 攻击混合流量（10% 恶意、CC 突发 5×） | 回放工具 |
-| **E** | 大 Body（1MB 上传）与慢速连接（Slowloris / H2 Rapid Reset） | 自研 |
+| **A** | HTTPS 长连接，H1.1，1KB GET，无规则 | `wrk2` / `Nighthawk` |
+| **B-0** | HTTPS 长连接，H2，4KB JSON POST，**无规则**（v0.1 透明代理基线） | `Nighthawk` / `h2load` |
+| **B** | HTTPS 长连接，H2，4KB JSON POST，托管规则集 PL1（不含响应体检测 / 含响应体检测分开统计） | `Nighthawk` / `k6` |
+| **C** | TLS 新建握手速率（ECDSA P-256，对比开启/关闭 `X25519MLKEM768`） | `h2load` / 自研 |
+| **D** | 攻击混合流量（10% 恶意、CC 突发 5×、随机限流键洪泛） | `twaf-replay` |
+| **E** | 大 Body（1MB~100MB 上传）、SSE 长流与慢速/协议攻击（Slowloris / H2 Rapid Reset） | 自研 |
+| **F** | HTTP/3（QUIC Frontend）与 XDP 高 PPS 洪水混合压测（v0.6+） | `TRex` / `pktgen` / `h2load` |
 
 基准结果存档于 CI，任何合并若导致 Profile A/B-0/B 的 P99 回退 > 5% 或吞吐回退 > 3% 即阻断；老旧 `x86-64-v2` 降级后端单独建立基线档案。
 

@@ -1,7 +1,7 @@
 # TWAF 遗留与复杂部署适配指南
 
-> 状态：草案 v0.1 ｜ 更新：2026-12-05
-> 关联文档：[技术架构](TECHNICAL_ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [运维手册](OPERATIONS.md) · [ADR-0007](adr/0007-legacy-deployment-adaptation.md)
+> 状态：草案 v0.2 ｜ 更新：2026-12-05
+> 关联文档：[技术架构](TECHNICAL_ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [验证与测试](TESTING_AND_VALIDATION.md) · [运维手册](OPERATIONS.md) · [ADR-0007](adr/0007-legacy-deployment-adaptation.md)
 
 大流量互联网企业的现网基础设施往往历经多年演进：裸金属与老旧虚拟机混跑、Linux 内核跨度大、多层传统四/七层负载均衡与多云 CDN 并存、老旧业务协议不规范、已有商业/自研 WAF 短期无法下线、甚至部分机房处于隔离内网。
 
@@ -34,7 +34,8 @@ TWAF 启动时自动探测内核版本、CPU 指令集（`AVX2` / `AVX-512` / `N
 | **L4 SNAT（非 DSR/无隧道）** | L4 LB SNAT IP | 仅靠 PROXY v1/v2 或 TOA（TCP Option） | 原生可采（TWAF 终止 TLS） | **不可用**（仅见 LB 协议栈） | **严禁按源 IP XDP_DROP**；仅可做 SYN/畸形包过滤或 L7 后再封 | 若 L4 无一致性哈希，降级为"配额分摊 + 异步聚合" |
 | **前置单/多 CDN（TLS 在 CDN 终止）** | CDN 回源节点 IP | 按 CDN 厂商独立配置受信 CIDR + 指定头（如 `CF-Connecting-IP`、`Ali-CDN-Real-IP`、右起剥离 `XFF`） | **仅见 CDN 指纹**；需 CDN 透传 `JA4` 头，或高敏域名直连 TWAF | 不可用 | 必须将全部 CDN 回源 CIDR 加入 **XDP 永不丢弃白名单** | 按解析后的真实 IP/指纹在用户态限流；热点 IP 回推 CDN API 封禁 |
 | **传统 L7 网关前置（Nginx/F5/ALB 后置 WAF）** | 上游 L7 网关 IP | 受信网关 CIDR + `XFF`/`X-Real-IP` | 不可用（除非上游透传） | 不可用 | 禁用客户端 IP 级 XDP 阻断 | 用户态多维限流（应用层 ID/Cookie/Header/真实 IP） |
-| **旁路镜像 / TAP（Mode C / C+）** | 镜像封包（可能带 ERSPAN/VXLAN/VLAN） | 镜像报文内层 IP 或 HTTP 头 | 可被动嗅探 ClientHello | 可被动嗅探 SYN 包 | 不适用（仅旁路收包） | 仅统计分析，不触发内联阻断 |
+| **旁路 L7 镜像（Mode C1，推荐）** | 现网网关/Ingress IP | 现网网关注入的 `X-Real-IP` / `XFF` | 不可用（除非网关注入指纹头） | 不可用 | 不适用 | 完整 L7 HTTP/Body 检测，仅统计分析（网关须设非阻塞镜像防反压） |
+| **旁路 L2/L3 包镜像（Mode C2：SPAN/TAP）** | 镜像封包（ERSPAN/VXLAN/VLAN） | 镜像报文内层 IP | 加密侧可嗅探 `ClientHello`（**因 TLS 1.3 前向保密无法被动解密 L7**） | 可被动嗅探 SYN | 不适用 | **加密侧仅能做 L3/L4/JA4 分析**；仅解密后明文网段经流重组器（`twaf-tap`）可还原 L7 |
 
 ### 2.1 eBPF/XDP 基础设施防误杀红线（Never-Drop Allowlist）
 
@@ -67,9 +68,12 @@ flowchart LR
     end
 ```
 
-1. **模式 C+（Mirror + 旁路联动阻断）**：
+1. **模式 C+（Mirror + 旁路联动阻断，严分 L7 镜像与包镜像边界）**：
    - **适用**：严禁任何额外网络跳数或串联风险的极老旧核心链路。
-   - **机制**：通过交换机 SPAN、ERSPAN/VXLAN 或网关异步镜像（如 Nginx `mirror`）将流量复制至 TWAF；TWAF 运行完整规则与语义检测，将确认的攻击 IP/指纹通过自动化插件（F5 iControl / Nginx 动态黑名单 / 云 WAF API / BGP FlowSpec）下发至现网边界阻断。
+   - **机制**：
+     - **首选 L7 HTTP 镜像（Mode C1）**：在现网 TLS 终止网关（Nginx `mirror` / Envoy `request_mirror_policies`）异步复制解密后的 HTTP 请求发往 `twaf-proxy`（必须开启网关侧非阻塞超时与并发上限，防止镜像端慢速反压主路）；
+     - **次选内网明文段包镜像（Mode C2）**：仅当在 TLS 卸载后的明文内网交换机做 SPAN/ERSPAN 时，经独立流重组组件还原 HTTP 报文送检（**注意：公网 443 端口包镜像因 TLS 1.3 前向保密无法被动解密 HTTP 载荷，仅能提取 L4/JA4 指纹**）；
+     - TWAF 将确认的高置信度攻击 IP/指纹通过联动插件（F5 iControl / Nginx 动态黑名单 / 云 WAF API / BGP FlowSpec）下发至现网边界阻断。
    - **限制**：无法拦截首包攻击（如单次 SQLi 漏洞利用），仅适合防扫描、CC、撞库与爬虫。
 2. **模式 E（存量网关外置鉴权检查：Ext-Authz / Auth-Subrequest）**：
    - **适用**：Nginx/OpenResty、Envoy、HAProxy、API 网关已深度绑定路由/Lua 逻辑，无法在前端再加一层代理。

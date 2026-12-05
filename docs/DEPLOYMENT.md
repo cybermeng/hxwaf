@@ -1,7 +1,7 @@
 # TWAF 部署架构
 
-> 状态：草案 v0.3 ｜ 更新：2026-12-05
-> 关联文档：[技术架构](TECHNICAL_ARCHITECTURE.md) · [遗留适配](LEGACY_ADAPTATION.md) · [运维手册](OPERATIONS.md) · [路线图](ROADMAP.md)
+> 状态：草案 v0.4 ｜ 更新：2026-12-05
+> 关联文档：[技术架构](TECHNICAL_ARCHITECTURE.md) · [遗留适配](LEGACY_ADAPTATION.md) · [验证与测试](TESTING_AND_VALIDATION.md) · [运维手册](OPERATIONS.md) · [路线图](ROADMAP.md)
 
 ---
 
@@ -35,7 +35,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | **A. 独立 WAF 层** | 位于 L4 LB 与现有 L7 网关之间的反向代理层 | 与业务网关解耦、可独立发布与旁路 | 多一跳（同机房 < 0.2ms） | v0.1 起主模式 |
 | **B. 入口合一** | TWAF 同时承担入口 L7 路由与负载 | 少一跳、降本 | 变更耦合，需路由能力成熟 | v1.0 后按需 |
-| **C. 旁路镜像** | 镜像生产流量至 Shadow 集群，只分析不拦截 | 零业务风险 | 无法验证拦截链路与真实延迟 | v0.1 ~ v0.4 验证、长期用于新引擎评估 |
+| **C. 旁路镜像** | 复制生产流量至 Shadow 集群，首选 **L7 HTTP 镜像（Mode C1）**；加密侧包镜像受限于 TLS 1.3 前向保密无法被动解密 L7 | 零串联风险（网关须设非阻塞镜像防反压） | 无法验证真实拦截链路 | v0.1 ~ v0.4 验证、长期用于新引擎评估 |
 | **D. 东西向/K8s** | Ingress 插件或 Sidecar 形态 | 覆盖内部 API | 资源开销大 | 远期评估 |
 | **C+. 镜像 + 联动封禁** | 旁路镜像流量，高置信度威胁 API 下发至现网 LB/CDN/高防阻断 | 零串联风险，不动现网 VIP | 无法拦截首包攻击 | 极老旧不可动核心链路 |
 | **E. 存量网关外置鉴权** | 现有 Nginx/Envoy/HAProxy 通过 `auth_request`/`ext_authz`/SPOE 调用 TWAF | 无需替换深度定制网关 | 多一次本地 RPC（需设 3~5ms Fail-Open） | 网关不可迁场景 |

@@ -1,7 +1,7 @@
 # TWAF 长期演进路线图
 
-> 状态：草案 v0.3 ｜ 更新：2026-12-05
-> 关联文档：[技术架构](TECHNICAL_ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [遗留适配](LEGACY_ADAPTATION.md) · [运维手册](OPERATIONS.md) · [技术雷达](TECH_RADAR.md)
+> 状态：草案 v0.4 ｜ 更新：2026-12-05
+> 关联文档：[技术架构](TECHNICAL_ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [遗留适配](LEGACY_ADAPTATION.md) · [验证与测试](TESTING_AND_VALIDATION.md) · [运维手册](OPERATIONS.md) · [技术雷达](TECH_RADAR.md)
 
 > **核心原则**：从最小可用集起步，**先敢上生产、绝不拖垮业务 → 再能精准拦截 → 再压低误报与提效 → 最后进化为智能化全栈 WAAP**。
 > 每个版本必须具备：**核心范围、非目标、生产验证方式、量化验收门禁、回滚方案**。所有性能指标以[基准测试 Profile](TECHNICAL_ARCHITECTURE.md#14-性能基准规范) 为口径。
@@ -55,9 +55,9 @@ flowchart LR
 ## M0 — 工程基座（零生产流量）
 
 - **核心范围**：
-  - Monorepo 骨架（Cargo workspace + Go 模块 + `proto/`），CI（构建、`clippy`、单测、`cargo-deny`/`cargo-audit`、SBOM、签名）。
-  - **基准测试平台**：固化 Profile A~E 与目标硬件，产出同硬件 **Nginx 基线**；CI 性能回退门禁。
-  - **Fuzz 框架**与首批 HTTP 解析语料；**流量采样与回放工具**原型（为 v0.3 回放做准备）。
+  - Monorepo 骨架（Cargo workspace + Go 模块 + `proto/`），CI（构建、`clippy`、单测、`Miri`/`ASan`/`loom`、`cargo-deny`/`cargo-audit`、SBOM、签名）。
+  - **三机物理隔离压测床**：固化开环压测 Profile A~E 与目标硬件，产出同硬件 **Nginx 基线**；CI 性能回退门禁。
+  - **Fuzz 框架**与首批 HTTP 解析语料；**原始字节保真录制与无副作用回放工具（`twaf-replay`，含保格式脱敏）**原型。
   - 规则测试框架雏形（正/负样本用例格式）。
 - **非目标**：任何生产流量。
 - **验收门禁**：CI 全绿；Nginx 基线数据归档；回放工具能读取采样数据并重放至测试集群。
@@ -76,7 +76,7 @@ flowchart LR
   - 指标（Prometheus）+ 异步结构化日志 → Vector → ClickHouse（或直写现有 Syslog/ES）。
   - Pingora 优雅升级（FD 接管 + systemd 托管 + H2 `GOAWAY` 分级排空）。
 - **非目标**：任何安全规则；HTTP/3；控制面。
-- **生产验证**：先模式 C 镜像流量 7×24 烤机；再 1% 非核心域名透明接入（模式 A）。
+- **生产验证**：先模式 C1（现网网关 L7 HTTP 镜像，配置非阻塞防反压）7×24 烤机；再 1% 非核心域名透明接入（模式 A）。
 - **验收门禁**：
   - Profile A / B-0（无规则基准）吞吐 ≥ 同硬件 Nginx 基线的 100%，新增 P99 ≤ 0.5ms；
   - 7×24 无崩溃、无内存增长趋势；优雅升级与节点摘除零请求失败；
@@ -102,7 +102,7 @@ flowchart LR
   - **规则单测框架 + 离线回放回归**（发布前门禁）；过载分级 L0~L3。
 - **非目标**：语义检测；集中计数服务。
 - **生产验证**：规则全量 Shadow 评估误报 → 极低误报规则组切 `enforce`；非高峰 CC 压测演练。
-- **验收门禁**：拦截口径误报率 ≤ 0.1%；限流路径新增 P99 ≤ 0.2ms；5× CC 突发下源站负载平稳；随机键攻击下内存有界。
+- **验收门禁**：待晋级规则 Shadow 分层抽样精准率（Precision）≥ 99.5%，Enforce 正常用户误伤 ≤ 0.001%（拦截口径 ≤ 0.1%）；限流路径新增 P99 ≤ 0.2ms；5× CC 突发下源站负载平稳；随机键攻击下内存有界。
 - **回滚**：规则组切回 Shadow（紧急通道 ≤ 30s）。
 
 ---
@@ -143,7 +143,7 @@ flowchart LR
   - **QUIC Frontend**（quiche）提供 HTTP/3，通过**已认证 UDS 元数据信封**传递真实 IP/SNI/QUIC JA4，共享证书与 Ticket 缓存，L4 UDP/443 对接 QUIC-LB CID 路由（见 [ADR-0002](adr/0002-tls-and-http3.md)）。
 - **前置条件**：节点内核 ≥ 6.1、网卡支持原生 XDP；明确与现有高防/清洗设备的分工。
 - **生产验证**：XDP 先 `PASS + 计数` 核对，再 `DROP`；HTTP/3 先对金丝雀 Cell 通过 `Alt-Svc` 开放。
-- **验收门禁**：原生 XDP 单核丢包 ≥ 500 万 PPS（视网卡驱动）；攻击期间正常请求 P99 无显著波动；HTTP/3 新增 P99 ≤ 1ms。
+- **验收门禁**：原生 XDP 单核丢包 ≥ 500 万 PPS（Profile F，视网卡驱动），基础设施 Never-Drop 误丢包 = 0；攻击期间正常请求 P99 无显著波动；HTTP/3 新增 P99 ≤ 1ms。
 - **回滚**：卸载 XDP 程序（退化为纯用户态）；撤销 `Alt-Svc`。
 
 ### v0.7 — JA4 指纹与分层 Bot 管理
@@ -152,7 +152,7 @@ flowchart LR
   - JA4（默认）+ JA4H/JA4T（`ja4plus` feature，**仅内部使用**，见 [ADR-0006](adr/0006-fingerprint-licensing.md)）；按指纹聚合限流；跨层一致性检测。
   - 挑战平台（**客户端类型感知**）：浏览器端无感 JS PoW / 交互式验证，API/gRPC/App 端返回结构化 JSON 429·403 / gRPC 状态码 / Tarpit / 蜜罐数据。
   - **Web Bot Auth（RFC 9421）验证**：识别可信爬虫与 AI Agent，支持"已验证 ≠ 已授权"的策略配置；AI 爬虫访问策略。
-- **注意**：前置 CDN 终止 TLS 的域名需 CDN 透传指纹（见[部署架构 §2.1](DEPLOYMENT.md#21-前置-cdn-时的关键注意事项)）。
+- **注意**：前置 CDN 终止 TLS 的域名需 CDN 透传指纹（见[部署架构 §2.1](DEPLOYMENT.md#21-前置多-cdn-时的关键注意事项)）。
 - **生产验证**：登录、领券、搜索等高价值接口先观测，量化自动化流量；高置信度伪造指纹先开无感挑战，监控转化率。
 - **验收门禁**：正常用户误伤 ≤ 0.001%；代理池爬虫拦截率 ≥ 90%；指纹计算新增 ≤ 50µs。
 - **回滚**：挑战策略切 Shadow。
@@ -193,6 +193,6 @@ flowchart LR
 
 ## 路线图治理
 
-- 每个版本结束时召开评审：核对验收门禁、更新 [技术雷达](TECH_RADAR.md) 与 ADR、校准后续周期。
+- 每个版本结束时召开评审：逐项核对 [分版本测试实施计划与硬门禁](TESTING_AND_VALIDATION.md#9-分版本验证与测试实施计划m0--v10)、更新 [技术雷达](TECH_RADAR.md) 与 ADR、校准后续周期。
 - 门禁未达成不得进入下一版本的流量扩大阶段；可并行开发，但不得并行放量。
 - 本路线图每季度复审一次。
