@@ -119,7 +119,7 @@ const FORBIDDEN_PATTERNS: &[(&str, &str)] = &[
 
 /// Validate a rule specification for safety, paranoia bounds, action/scope validity, and linear-time regex constraints.
 pub fn validate_rule(rule: &RuleSpec) -> Result<(), DslError> {
-    if rule.id.trim().is_empty() {
+    if rule.id.trim().is_empty() || rule.id.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b',') {
         return Err(DslError::EmptyId);
     }
     if rule.expr.trim().is_empty() {
@@ -410,5 +410,60 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn missing_header_ne_evaluates_true_and_malformed_json_sample_is_rejected() {
+        let missing_hdr_rule = RuleSpec {
+            id: "require-auth-header".to_string(),
+            version: 1,
+            phase: PipelinePhase::P2RequestHeaders,
+            expr: r#"http.headers["X-Auth"] != "secret""#.to_string(),
+            action: "block".to_string(),
+            score: 10,
+            paranoia: 1,
+            mode: RuleMode::Enforce,
+            owner: "secops".to_string(),
+            tests: RuleTestCases {
+                positive: vec![r#"{"uri":"/api","headers":{}}"#.to_string()],
+                negative: vec![r#"{"uri":"/api","headers":{"X-Auth":"secret"}}"#.to_string()],
+            },
+            canary_percent: 100,
+            priority: 10,
+            scope: RuleScope::default(),
+        };
+        let compiled = CompiledPolicySet::compile(&[missing_hdr_rule], true).unwrap();
+        assert_eq!(compiled.len(), 1);
+
+        // Malformed JSON test sample must fail instead of silently falling back.
+        let malformed_sample = RuleSpec {
+            id: "malformed-test".to_string(),
+            version: 1,
+            phase: PipelinePhase::P2RequestHeaders,
+            expr: r#"http.path == "/x""#.to_string(),
+            action: "block".to_string(),
+            score: 5,
+            paranoia: 1,
+            mode: RuleMode::Enforce,
+            owner: "secops".to_string(),
+            tests: RuleTestCases {
+                positive: vec!["{not-valid-json".to_string()],
+                negative: vec![r#"{"uri":"/y"}"#.to_string()],
+            },
+            canary_percent: 100,
+            priority: 10,
+            scope: RuleScope::default(),
+        };
+        assert!(matches!(
+            CompiledPolicySet::compile(&[malformed_sample], true),
+            Err(DslError::ParseError(_))
+        ));
+
+        // CRLF or comma in rule ID must be rejected to prevent header injection.
+        let bad_id = RuleSpec {
+            id: "bad\r\nid".to_string(),
+            ..sample_rule(r#"http.path == "/x""#)
+        };
+        assert_eq!(validate_rule(&bad_id), Err(DslError::EmptyId));
     }
 }

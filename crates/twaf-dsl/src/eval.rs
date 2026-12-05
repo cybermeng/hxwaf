@@ -341,7 +341,7 @@ struct StructuredSample {
 /// Runs a rule's mandatory positive and negative test cases as a bundle self-check gate.
 pub fn verify_rule_self_tests(rule: &CompiledRule) -> Result<(), DslError> {
     for sample in &rule.spec.tests.positive {
-        if !eval_sample(rule, sample) {
+        if !eval_sample(rule, sample)? {
             return Err(DslError::SelfTestFailed {
                 rule_id: rule.spec.id.clone(),
                 kind: "positive",
@@ -350,7 +350,7 @@ pub fn verify_rule_self_tests(rule: &CompiledRule) -> Result<(), DslError> {
         }
     }
     for sample in &rule.spec.tests.negative {
-        if eval_sample(rule, sample) {
+        if eval_sample(rule, sample)? {
             return Err(DslError::SelfTestFailed {
                 rule_id: rule.spec.id.clone(),
                 kind: "negative",
@@ -361,43 +361,48 @@ pub fn verify_rule_self_tests(rule: &CompiledRule) -> Result<(), DslError> {
     Ok(())
 }
 
-fn eval_sample(rule: &CompiledRule, sample: &str) -> bool {
+fn eval_sample(rule: &CompiledRule, sample: &str) -> Result<bool, DslError> {
     let mut budget = CooperativeBudget::new(10_000, std::time::Duration::from_secs(1), 64);
     let trimmed = sample.trim();
     if trimmed.starts_with('{') {
-        if let Ok(s) = serde_json::from_str::<StructuredSample>(trimmed) {
-            let client_ip = s
-                .client_ip
-                .as_deref()
-                .and_then(|ip| ip.parse::<IpAddr>().ok())
-                .unwrap_or(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)));
-            let peer_ip = s
-                .peer_ip
-                .as_deref()
-                .and_then(|ip| ip.parse::<IpAddr>().ok())
-                .unwrap_or(client_ip);
-            let host = s.host.as_deref().unwrap_or("example.com");
-            let method = s.method.as_deref().unwrap_or("GET");
-            let uri = s.uri.as_deref().unwrap_or("/");
-            let (path, query) = split_uri(uri);
-            let hdr_owned: Vec<(String, String)> = s.headers.into_iter().collect();
-            let hdr_refs: Vec<(&str, &str)> = hdr_owned
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            let ctx = EvalContext {
-                request_id: "self-test",
-                client_ip,
-                peer_ip,
-                host,
-                method,
-                uri,
-                path,
-                query,
-                headers: &hdr_refs,
-            };
-            return rule.eval_expr(&ctx, &mut budget);
-        }
+        let s: StructuredSample = serde_json::from_str(trimmed).map_err(|e| {
+            DslError::ParseError(format!(
+                "invalid structured JSON test sample in rule '{}': {e}",
+                rule.spec.id
+            ))
+        })?;
+        let client_ip = s
+            .client_ip
+            .as_deref()
+            .and_then(|ip| ip.parse::<IpAddr>().ok())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)));
+        let peer_ip = s
+            .peer_ip
+            .as_deref()
+            .and_then(|ip| ip.parse::<IpAddr>().ok())
+            .unwrap_or(client_ip);
+        let host = s.host.as_deref().unwrap_or("example.com");
+        let method = s.method.as_deref().unwrap_or("GET");
+        let uri = s.uri.as_deref().unwrap_or("/");
+        let (path, query) = split_uri(uri);
+        let hdr_owned: Vec<(String, String)> = s.headers.into_iter().collect();
+        let hdr_refs: Vec<(&str, &str)> = hdr_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let ctx = EvalContext {
+            request_id: "self-test",
+            client_ip,
+            peer_ip,
+            host,
+            method,
+            uri,
+            path,
+            query,
+            headers: &hdr_refs,
+        };
+        // Validate BOTH scope binding (Host + Path Prefix + Method) and expression together.
+        return Ok(rule.eval(&ctx, &mut budget));
     }
 
     // Plain-text sample (backward-compatible with M0 query/URI rule tests like `id=1 union select 1,2`).
@@ -418,7 +423,7 @@ fn eval_sample(rule: &CompiledRule, sample: &str) -> bool {
         query,
         headers: &[],
     };
-    rule.eval_expr(&ctx, &mut budget)
+    Ok(rule.eval_expr(&ctx, &mut budget))
 }
 
 fn split_uri(uri: &str) -> (&str, &str) {
@@ -504,26 +509,8 @@ fn eval_expr(expr: &Expr, ctx: &EvalContext<'_>, budget: &mut CooperativeBudget)
             StrField::Path => eval_str_op(ctx.path, op, false),
             StrField::Query => eval_str_op(ctx.query, op, false),
             StrField::Method => eval_str_op(ctx.method, op, true),
-            StrField::UserAgent => {
-                let mut matched = false;
-                for &(k, v) in ctx.headers {
-                    if k.eq_ignore_ascii_case("user-agent") && eval_str_op(v, op, false) {
-                        matched = true;
-                        break;
-                    }
-                }
-                matched
-            }
-            StrField::Header(target) => {
-                let mut matched = false;
-                for &(k, v) in ctx.headers {
-                    if k.eq_ignore_ascii_case(target) && eval_str_op(v, op, false) {
-                        matched = true;
-                        break;
-                    }
-                }
-                matched
-            }
+            StrField::UserAgent => eval_header_field(ctx.headers, "user-agent", op),
+            StrField::Header(target) => eval_header_field(ctx.headers, target, op),
         },
         Expr::AnyArg { op } => {
             for pair in ctx.query.split('&') {
@@ -551,6 +538,28 @@ fn unmap_ip(ip: IpAddr) -> IpAddr {
         },
         other => other,
     }
+}
+
+fn eval_header_field(headers: &[(&str, &str)], target: &str, op: &StrMatchOp) -> bool {
+    let mut found_any = false;
+    let is_ne = matches!(op, StrMatchOp::Ne(_));
+    for &(k, v) in headers {
+        if k.eq_ignore_ascii_case(target) {
+            found_any = true;
+            let res = eval_str_op(v, op, false);
+            if is_ne {
+                if !res {
+                    return false;
+                }
+            } else if res {
+                return true;
+            }
+        }
+    }
+    if !found_any {
+        return eval_str_op("", op, false);
+    }
+    is_ne
 }
 
 fn eval_str_op(val: &str, op: &StrMatchOp, icase_eq: bool) -> bool {

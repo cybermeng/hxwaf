@@ -137,11 +137,11 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
                 owner: "secops".to_string(),
                 tests: RuleTestCases {
                     positive: vec![
-                        r#"{"uri":"/admin/users","headers":{"User-Agent":"sqlmap/1.8"}}"#
+                        r#"{"host":"api.example.com","method":"GET","uri":"/admin/users","headers":{"User-Agent":"sqlmap/1.8"}}"#
                             .to_string(),
                     ],
                     negative: vec![
-                        r#"{"uri":"/public/ok","headers":{"User-Agent":"Mozilla/5.0"}}"#
+                        r#"{"host":"api.example.com","method":"GET","uri":"/public/ok","headers":{"User-Agent":"Mozilla/5.0"}}"#
                             .to_string(),
                     ],
                 },
@@ -543,12 +543,19 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
     assert_eq!(status, 400);
     assert!(poison_body.contains("\"active_policy_version\":2"));
 
-    // 11. Emergency IP ban + Never-Drop protection.
-    let (status, _, _) = send_http_request(
-        &admin_addr,
-        "POST /admin/emergency/ban?cidr=10.99.1.1&ttl=60&reason=test-never-drop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    );
-    assert_eq!(status, 400);
+    // 11. Emergency IP ban + Never-Drop protection (including supernet 0.0.0.0/0 & 10.0.0.0/8).
+    for protected_cidr in ["10.99.1.1", "10.0.0.0/8", "0.0.0.0/0"] {
+        let (status, _, _) = send_http_request(
+            &admin_addr,
+            &format!(
+                "POST /admin/emergency/ban?cidr={protected_cidr}&ttl=60&reason=test-never-drop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(
+            status, 400,
+            "expected 400 Never-Drop rejection for {protected_cidr}"
+        );
+    }
 
     let (status, _, _) = send_http_request(
         &admin_addr,

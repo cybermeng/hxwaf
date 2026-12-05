@@ -20,6 +20,8 @@ use twaf_config::{normalize_ip, verify_bundle_upgrade, BundleError, BundleManife
 use twaf_dsl::{CompiledPolicySet, DslError, RuleSpec};
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_DATAPLANE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const MAX_EMERGENCY_ENTRIES: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyPayload {
@@ -107,6 +109,11 @@ impl CompiledEmergencyList {
         list: &EmergencyList,
         never_drop: &CidrMatcher,
     ) -> Result<Self, BundleSyncError> {
+        if list.entries.len() > MAX_EMERGENCY_ENTRIES {
+            return Err(BundleSyncError::EmergencyListFull {
+                limit: MAX_EMERGENCY_ENTRIES,
+            });
+        }
         let mut entries = Vec::with_capacity(list.entries.len());
         let mut skipped_never_drop = 0usize;
 
@@ -160,11 +167,13 @@ impl CompiledEmergencyList {
         first_block
     }
 
-    /// Returns a cloned table with one runtime emergency ban appended (fails if matching `never_drop`).
+    /// Returns a cloned table with expired entries pruned and one runtime emergency ban appended
+    /// (fails if matching `never_drop` or exceeding `MAX_EMERGENCY_ENTRIES`).
     pub fn with_runtime_ban(
         &self,
         cidr: &str,
         expires_at_ms: Option<u64>,
+        now_ms: u64,
         reason: String,
         never_drop: &CidrMatcher,
     ) -> Result<Self, BundleSyncError> {
@@ -173,6 +182,13 @@ impl CompiledEmergencyList {
             return Err(BundleSyncError::NeverDropProtected(net.to_string()));
         }
         let mut next = self.clone();
+        next.entries
+            .retain(|e| e.expires_at_ms.is_none_or(|exp| now_ms < exp));
+        if next.entries.len() >= MAX_EMERGENCY_ENTRIES {
+            return Err(BundleSyncError::EmergencyListFull {
+                limit: MAX_EMERGENCY_ENTRIES,
+            });
+        }
         next.version = next.version.saturating_add(1);
         next.entries.push(CompiledEmergencyEntry {
             net,
@@ -208,6 +224,10 @@ pub enum BundleSyncError {
     InvalidCidr(String),
     #[error("emergency block '{0}' overlaps Never-Drop infrastructure allowlist")]
     NeverDropProtected(String),
+    #[error("emergency list exceeds capacity limit {limit}")]
+    EmergencyListFull { limit: usize },
+    #[error("bundle requires dataplane >= {required}, current is {current}")]
+    IncompatibleDataplaneVersion { required: String, current: String },
     #[error("failed to load both primary bundle ({primary_err}) and LKG ({lkg_err})")]
     BothPrimaryAndLkgFailed {
         primary_err: String,
@@ -328,6 +348,10 @@ pub fn verify_and_compile_bundle(
     run_self_tests: bool,
 ) -> Result<VerifiedBundle, BundleSyncError> {
     verify_bundle_upgrade(current_version, &envelope.manifest, max_supported_schema)?;
+    check_min_dataplane_version(
+        &envelope.manifest.min_dataplane_version,
+        CURRENT_DATAPLANE_VERSION,
+    )?;
 
     let payload_bytes = BASE64.decode(envelope.payload_b64.trim())?;
     let actual_sha = hex::encode(sha256(&payload_bytes));
@@ -369,7 +393,7 @@ pub fn persist_envelope_atomically(
     }
     let data = serde_json::to_vec_pretty(envelope)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = lkg_path.with_extension("bundle.lkg.tmp");
+    let tmp = lkg_path.with_extension(format!("bundle.lkg.{}.tmp", std::process::id()));
     {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(&data)?;
@@ -427,10 +451,34 @@ fn parse_ip_or_cidr(raw: &str) -> Result<IpNet, BundleSyncError> {
     Err(BundleSyncError::InvalidCidr(raw.to_string()))
 }
 
+fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let core = raw.trim().split('-').next()?.trim_start_matches('v');
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn check_min_dataplane_version(required: &str, current: &str) -> Result<(), BundleSyncError> {
+    let Some(req_v) = parse_semver_triple(required) else {
+        return Err(BundleSyncError::IncompatibleDataplaneVersion {
+            required: required.to_string(),
+            current: current.to_string(),
+        });
+    };
+    let cur_v = parse_semver_triple(current).unwrap_or((0, 0, 0));
+    if cur_v < req_v {
+        return Err(BundleSyncError::IncompatibleDataplaneVersion {
+            required: required.to_string(),
+            current: current.to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn overlaps_never_drop(net: IpNet, never_drop: &CidrMatcher) -> bool {
-    never_drop.contains(net.addr())
-        || never_drop.contains(net.network())
-        || never_drop.contains(net.broadcast())
+    never_drop.overlaps(net)
 }
 
 #[cfg(test)]
@@ -493,6 +541,14 @@ mod tests {
             BundleSyncError::Manifest(BundleError::RollbackRejected { .. })
         ));
 
+        // 3b. Incompatible min_dataplane_version rejected.
+        let future_env = sign_bundle(2, 1, "9.9.0", &payload, &priv_hex).unwrap();
+        let err = verify_and_compile_bundle(&future_env, 1, 1, &pub_hex, true).unwrap_err();
+        assert!(matches!(
+            err,
+            BundleSyncError::IncompatibleDataplaneVersion { .. }
+        ));
+
         // 4. LKG fallback succeeds when primary bundle is poisoned/corrupted (Chaos C-01/C-02).
         let dir = std::env::temp_dir().join("twaf-bundle-lkg-test");
         let _ = fs::remove_dir_all(&dir);
@@ -552,11 +608,28 @@ mod tests {
             None
         );
 
-        // Runtime ban on CDN IP is also rejected.
-        let ban_err = compiled
-            .with_runtime_ban("10.10.2.3", None, "bad".to_string(), &never_drop)
-            .unwrap_err();
-        assert!(matches!(ban_err, BundleSyncError::NeverDropProtected(_)));
+        // Runtime ban on CDN IP AND supernets covering CDN CIDR (e.g. 10.0.0.0/8, 0.0.0.0/0) are all rejected!
+        for dangerous in ["10.10.2.3", "10.0.0.0/8", "0.0.0.0/0"] {
+            let ban_err = compiled
+                .with_runtime_ban(dangerous, None, 1500, "bad".to_string(), &never_drop)
+                .unwrap_err();
+            assert!(
+                matches!(ban_err, BundleSyncError::NeverDropProtected(_)),
+                "expected NeverDropProtected for {dangerous}"
+            );
+        }
+
+        // Expired entries are pruned on subsequent runtime bans.
+        let pruned = compiled
+            .with_runtime_ban(
+                "198.51.100.250",
+                None,
+                2500,
+                "fresh".to_string(),
+                &never_drop,
+            )
+            .unwrap();
+        assert_eq!(pruned.entry_count(), 2); // expired 203.0.113.50 pruned, 198.51.100.0/24 + .250 kept
 
         // Non-infrastructure IP is blocked before TTL, unblocked after TTL.
         let active = compiled

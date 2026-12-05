@@ -1,12 +1,14 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+
+const MAX_REMOTE_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
 use twaf_bundle::{
     load_bundle_with_lkg, persist_envelope_atomically, verify_and_compile_bundle,
     CompiledEmergencyList, EmergencyList, SignedBundleEnvelope, CURRENT_SCHEMA_VERSION,
@@ -63,6 +65,8 @@ pub struct SharedState {
     pub metrics: Arc<MetricsRegistry>,
     pub access_logger: AsyncAccessLogger,
     pub runtime_profile: RuntimeProfile,
+    policy_write_lock: Mutex<()>,
+    emergency_write_lock: Mutex<()>,
     fail_open: AtomicBool,
     initialized: AtomicBool,
     lkg_loaded: AtomicBool,
@@ -119,9 +123,23 @@ impl SharedState {
             config.policy.bundle_path.as_deref(),
             config.policy.public_key_hex.as_deref(),
         ) {
-            if !bundle_src.starts_with("http://") {
+            let lkg = config.policy.lkg_bundle_path.as_deref().map(Path::new);
+            if bundle_src.starts_with("http://") {
+                // Offline startup resilience (Chaos C-02): pre-load verified LKG bundle if present
+                // before remote HTTP policy server is polled.
+                if let Some(lkg_path) = lkg.filter(|p| p.exists()) {
+                    if let Ok((verified, _)) = load_bundle_with_lkg(lkg_path, None, pub_hex) {
+                        metrics
+                            .policy_version
+                            .store(verified.manifest.version, Ordering::Relaxed);
+                        initial_policy = ActivePolicy {
+                            version: verified.manifest.version,
+                            rules: verified.policy,
+                        };
+                    }
+                }
+            } else {
                 let primary = Path::new(bundle_src);
-                let lkg = config.policy.lkg_bundle_path.as_deref().map(Path::new);
                 if primary.exists() || lkg.is_some_and(Path::exists) {
                     let (verified, from_lkg) = load_bundle_with_lkg(primary, lkg, pub_hex)
                         .map_err(|e| format!("failed to load initial policy bundle: {e}"))?;
@@ -172,6 +190,8 @@ impl SharedState {
             metrics,
             access_logger,
             runtime_profile,
+            policy_write_lock: Mutex::new(()),
+            emergency_write_lock: Mutex::new(()),
             initialized: AtomicBool::new(true),
             lkg_loaded: AtomicBool::new(true),
             draining: AtomicBool::new(false),
@@ -201,22 +221,25 @@ impl SharedState {
                     };
                 }
                 twaf_bundle::EmergencyAction::Block => {
-                    self.metrics
-                        .emergency_blocks
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.metrics
-                        .p2_policy_latency
-                        .observe(p2_policy_start.elapsed());
-                    return AdmissionDecision::Block {
-                        policy_version,
-                        reason: if em.reason.is_empty() {
-                            "emergency_ip_blocked".to_string()
-                        } else {
-                            format!("emergency_ip_blocked:{}", em.reason)
-                        },
-                        matched_rules: vec![format!("emergency:{}", em.cidr)],
-                        is_emergency: true,
-                    };
+                    // Defense-in-depth second check (LEGACY_ADAPTATION §2.1): never block Never-Drop infrastructure IPs.
+                    if !self.never_drop.contains(ctx.client_ip) {
+                        self.metrics
+                            .emergency_blocks
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.metrics
+                            .p2_policy_latency
+                            .observe(p2_policy_start.elapsed());
+                        return AdmissionDecision::Block {
+                            policy_version,
+                            reason: if em.reason.is_empty() {
+                                "emergency_ip_blocked".to_string()
+                            } else {
+                                format!("emergency_ip_blocked:{}", em.reason)
+                            },
+                            matched_rules: vec![format!("emergency:{}", em.cidr)],
+                            is_emergency: true,
+                        };
+                    }
                 }
             }
         }
@@ -269,10 +292,16 @@ impl SharedState {
     }
 
     /// Atomically verifies, self-checks, compiles, swaps (`ArcSwap`), and persists an incoming policy bundle.
+    /// Writers are serialized by `policy_write_lock` to prevent concurrent monotonic version rollbacks,
+    /// while hot-path readers remain 100% lock-free via `ArcSwap::load()`.
     pub fn reload_policy_from_envelope(
         &self,
         envelope: &SignedBundleEnvelope,
     ) -> Result<u64, String> {
+        let _guard = self
+            .policy_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(pub_hex) = self.config.policy.public_key_hex.as_deref() else {
             self.metrics
                 .policy_reloads_rejected
@@ -348,8 +377,12 @@ impl SharedState {
         let raw = fetch_source_text(src).await?;
         let list: EmergencyList =
             serde_json::from_str(&raw).map_err(|e| format!("invalid emergency list JSON: {e}"))?;
+        let _guard = self
+            .emergency_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let current_ver = self.emergency_list.load().version;
-        if list.version == current_ver && current_ver != 0 {
+        if list.version <= current_ver && current_ver != 0 {
             return Ok(false);
         }
         let compiled =
@@ -361,21 +394,26 @@ impl SharedState {
         Ok(true)
     }
 
-    /// Applies an immediate runtime emergency IP/CIDR block (protected by Never-Drop allowlist).
+    /// Applies an immediate runtime emergency IP/CIDR block (serialized writers + Never-Drop protection).
     pub fn apply_emergency_ban(
         &self,
         cidr: &str,
         ttl_secs: u64,
         reason: String,
     ) -> Result<u64, String> {
+        let _guard = self
+            .emergency_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = now_millis();
         let expires_at_ms = if ttl_secs > 0 {
-            Some(now_millis().saturating_add(ttl_secs.saturating_mul(1000)))
+            Some(now.saturating_add(ttl_secs.saturating_mul(1000)))
         } else {
             None
         };
         let current = self.emergency_list.load();
         let next = current
-            .with_runtime_ban(cidr, expires_at_ms, reason, &self.never_drop)
+            .with_runtime_ban(cidr, expires_at_ms, now, reason, &self.never_drop)
             .map_err(|e| e.to_string())?;
         let ver = next.version;
         self.metrics
@@ -386,6 +424,10 @@ impl SharedState {
     }
 
     pub fn clear_emergency_bans(&self) {
+        let _guard = self
+            .emergency_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.metrics
             .emergency_list_version
             .store(0, Ordering::Relaxed);
@@ -485,9 +527,15 @@ async fn http_get_plain(host_port: &str, path: &str) -> Result<String, String> {
             .map_err(|e| format!("write request: {e}"))?;
         let mut raw = Vec::new();
         stream
+            .take(MAX_REMOTE_BUNDLE_BYTES + 1)
             .read_to_end(&mut raw)
             .await
             .map_err(|e| format!("read response: {e}"))?;
+        if raw.len() as u64 > MAX_REMOTE_BUNDLE_BYTES {
+            return Err(format!(
+                "policy response exceeds max size limit ({MAX_REMOTE_BUNDLE_BYTES} bytes)"
+            ));
+        }
         let text = String::from_utf8_lossy(&raw);
         let (head, body) = text
             .split_once("\r\n\r\n")

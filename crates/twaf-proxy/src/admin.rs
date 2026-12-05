@@ -141,6 +141,55 @@ fn parse_headers_owned(raw_req: &str) -> Vec<(String, String)> {
     hdrs
 }
 
+fn resolve_mode_e_client_ip(state: &SharedState, headers: &[(&str, &str)]) -> IpAddr {
+    // Prefer unambiguous X-Real-IP injected by trusted fronting gateway (Nginx auth_request / Envoy ext_authz).
+    let real_ips: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("x-real-ip"))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+        .collect();
+    if let Some(&first) = real_ips.first() {
+        if real_ips.iter().all(|v| *v == first) {
+            if let Ok(ip) = first.parse::<IpAddr>() {
+                return twaf_config::normalize_ip(ip);
+            }
+        }
+    }
+
+    // Fallback: combine all X-Forwarded-For lines in order and walk right-to-left (never trust leftmost spoofable IP).
+    let xff_vals: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for"))
+        .map(|(_, v)| *v)
+        .collect();
+    if !xff_vals.is_empty() {
+        let combined = xff_vals.join(", ");
+        let mut fallback = None;
+        for part in combined.rsplit(',') {
+            let Ok(ip) = part.trim().parse::<IpAddr>() else {
+                break;
+            };
+            let norm = twaf_config::normalize_ip(ip);
+            if state.trusted_hops.match_peer(norm).is_none() {
+                return norm;
+            }
+            fallback = Some(norm);
+        }
+        if let Some(ip) = fallback {
+            return ip;
+        }
+    }
+
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+fn sanitize_header_value(val: &str) -> String {
+    val.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
+}
+
 fn find_header_ci<'a>(headers: &'a [(&'a str, &'a str)], name: &str) -> Option<&'a str> {
     headers
         .iter()
@@ -193,15 +242,7 @@ fn handle_mode_e_authz(
         return resp;
     }
 
-    let raw_ip = find_header_ci(headers, "x-real-ip")
-        .or_else(|| {
-            find_header_ci(headers, "x-forwarded-for")
-                .and_then(|v| v.split(',').next().map(str::trim))
-        })
-        .unwrap_or("127.0.0.1");
-    let client_ip = raw_ip
-        .parse::<IpAddr>()
-        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let client_ip = resolve_mode_e_client_ip(state, headers);
     let host = find_header_ci(headers, "x-original-host")
         .or_else(|| find_header_ci(headers, "host"))
         .unwrap_or("");
@@ -467,7 +508,11 @@ async fn write_admin_response(
         response.body.len()
     );
     for (k, v) in response.extra_headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
+        head.push_str(&format!(
+            "{}: {}\r\n",
+            sanitize_header_value(&k),
+            sanitize_header_value(&v)
+        ));
     }
     head.push_str("\r\n");
     head.push_str(&response.body);

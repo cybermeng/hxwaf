@@ -293,10 +293,16 @@ impl ProxyConfig {
         .map_err(|e| ConfigLoadError::Validation(e.to_string()))?;
 
         if let Some(bundle_path) = &self.policy.bundle_path {
-            if bundle_path.trim().is_empty() {
+            let trimmed = bundle_path.trim();
+            if trimmed.is_empty() {
                 return Err(ConfigLoadError::Validation(
                     "policy.bundle_path must not be empty".to_string(),
                 ));
+            }
+            if trimmed.contains("://") && !trimmed.starts_with("http://") {
+                return Err(ConfigLoadError::Validation(format!(
+                    "unsupported URL scheme in policy.bundle_path '{bundle_path}' (expected local path or http://)"
+                )));
             }
             let pub_hex = self
                 .policy
@@ -309,6 +315,11 @@ impl ProxyConfig {
                     "policy.public_key_hex must be a 64-char hex Ed25519 public key when policy.bundle_path is configured".to_string(),
                 ));
             }
+        }
+        if self.policy.poll_interval_ms == 0 || self.policy.emergency_poll_interval_ms == 0 {
+            return Err(ConfigLoadError::Validation(
+                "policy poll intervals must be > 0".to_string(),
+            ));
         }
 
         if self.routes.is_empty() {
@@ -375,7 +386,7 @@ fn persist_lkg_atomically(lkg_path: &Path, cfg: &ProxyConfig) -> std::io::Result
     }
     let serialized = serde_json::to_vec_pretty(cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = lkg_path.with_extension("lkg.tmp");
+    let tmp = lkg_path.with_extension(format!("lkg.{}.tmp", std::process::id()));
     {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(&serialized)?;

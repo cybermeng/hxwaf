@@ -2,12 +2,14 @@
 
 //! TWAF operator & GitOps CLI v0.2 (`status`, `killswitch`, `drain`, `emergency-ban`, `policy-reload`, `bundle`).
 
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
+
+const MAX_ADMIN_RESP_BYTES: u64 = 4 * 1024 * 1024;
 
 use clap::{Parser, Subcommand};
 use twaf_bundle::{
@@ -146,8 +148,14 @@ fn send_admin_http(
 
     let mut raw = Vec::new();
     stream
+        .take(MAX_ADMIN_RESP_BYTES + 1)
         .read_to_end(&mut raw)
         .map_err(|e| format!("read response: {e}"))?;
+    if raw.len() as u64 > MAX_ADMIN_RESP_BYTES {
+        return Err(format!(
+            "admin response exceeds safety cap ({MAX_ADMIN_RESP_BYTES} bytes)"
+        ));
+    }
     let text = String::from_utf8_lossy(&raw);
     let (head, body) = text
         .split_once("\r\n\r\n")
@@ -159,6 +167,29 @@ fn send_admin_http(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     Ok((status, body.to_string()))
+}
+
+fn write_private_key_file(path: &Path, content: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("create private key {}: {e}", path.display()))?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 0600 private key {}: {e}", path.display()))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("write private key {}: {e}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, content).map_err(|e| e.to_string())
+    }
 }
 
 fn load_rules_dir(dir: &PathBuf) -> Result<Vec<RuleSpec>, String> {
@@ -263,7 +294,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 if let Some(p) = out_pub.parent() {
                     let _ = fs::create_dir_all(p);
                 }
-                fs::write(&out_priv, format!("{priv_hex}\n")).map_err(|e| e.to_string())?;
+                write_private_key_file(&out_priv, &format!("{priv_hex}\n"))?;
                 fs::write(&out_pub, format!("{pub_hex}\n")).map_err(|e| e.to_string())?;
                 println!(
                     "{}",

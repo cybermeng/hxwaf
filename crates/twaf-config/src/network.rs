@@ -53,6 +53,16 @@ impl CidrMatcher {
         self.nets.iter().any(|net| net.contains(&norm))
     }
 
+    /// Returns `true` if `candidate` overlaps any CIDR in this matcher (either subset OR supernet).
+    pub fn overlaps(&self, candidate: IpNet) -> bool {
+        let norm_cand =
+            IpNet::new(normalize_ip(candidate.addr()), candidate.prefix_len()).unwrap_or(candidate);
+        self.nets.iter().any(|net| {
+            let norm_net = IpNet::new(normalize_ip(net.addr()), net.prefix_len()).unwrap_or(*net);
+            norm_net.contains(&norm_cand) || norm_cand.contains(&norm_net)
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.nets.is_empty()
     }
