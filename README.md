@@ -28,6 +28,7 @@
 | [技术雷达](docs/TECH_RADAR.md) | Adopt / Trial / Assess / Hold 与复审机制 |
 | [架构决策记录](docs/adr/README.md) | 关键技术决策 |
 | [文档审核报告](docs/REVIEW-2026-12.md) | 文档多轮审核发现与修订记录 |
+| [v0.1 代码审计报告](docs/CODE_REVIEW-v0.1.md) | M0/v0.1 全量代码安全、稳定性与规格一致性审计及修复闭环 |
 
 ## 已确认的核心架构决策
 

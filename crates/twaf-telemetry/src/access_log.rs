@@ -35,6 +35,12 @@ pub struct AsyncAccessLogger {
     metrics: Arc<MetricsRegistry>,
 }
 
+fn write_record<W: Write>(buf: &mut BufWriter<W>, record: &AccessLogRecord) {
+    if let Ok(line) = serde_json::to_string(record) {
+        let _ = writeln!(buf, "{line}");
+    }
+}
+
 impl AsyncAccessLogger {
     pub fn with_writer<W: Write + Send + 'static>(
         capacity: usize,
@@ -47,13 +53,12 @@ impl AsyncAccessLogger {
             .spawn(move || {
                 let mut buf = BufWriter::new(writer);
                 while let Ok(record) = rx.recv() {
-                    if let Ok(line) = serde_json::to_string(&record) {
-                        let _ = writeln!(buf, "{line}");
+                    write_record(&mut buf, &record);
+                    // Drain any queued burst records before flushing once to avoid per-line syscalls.
+                    while let Ok(next) = rx.try_recv() {
+                        write_record(&mut buf, &next);
                     }
-                    // Flush periodically when channel drains so logs remain prompt without per-line syscalls.
-                    if rx.try_recv().is_err() {
-                        let _ = buf.flush();
-                    }
+                    let _ = buf.flush();
                 }
                 let _ = buf.flush();
             })

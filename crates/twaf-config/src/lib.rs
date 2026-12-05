@@ -14,8 +14,8 @@ pub use network::{
     OriginCloakingEvaluator, TrustedHopTable,
 };
 pub use proxy_config::{
-    load_config_with_lkg, ConfigLoadError, ConfigSource, ProxyConfig, RouteConfig, TlsListenConfig,
-    UpstreamConfig,
+    load_config_with_lkg, normalize_host, sni_hostname, ConfigLoadError, ConfigSource, ProxyConfig,
+    RouteConfig, TlsListenConfig, UpstreamConfig,
 };
 
 /// Immutable, content-addressed, signed policy bundle manifest (platform-independent).
@@ -289,11 +289,65 @@ mod tests {
         assert_eq!(src, ConfigSource::Primary);
         assert_eq!(loaded.routes.len(), 2);
 
-        // Corrupt primary and ensure LKG fallback succeeds.
-        std::fs::write(&primary, "invalid = [toml").unwrap();
+        // Corrupt primary with invalid CIDR and ensure validate() rejects it and LKG fallback succeeds.
+        let mut bad_cidr_cfg = cfg.clone();
+        bad_cidr_cfg.origin_cloaking.allowed_cdn_cidrs = vec!["999.999.999.999/99".to_string()];
+        std::fs::write(&primary, toml::to_string(&bad_cidr_cfg).unwrap()).unwrap();
         let (fallback, src2) = load_config_with_lkg(&primary, Some(&lkg)).unwrap();
         assert_eq!(src2, ConfigSource::LkgFallback);
         assert_eq!(fallback.routes.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prevents_multi_header_xff_and_duplicate_real_ip_smuggling() {
+        let table = TrustedHopTable::compile(&[TrustedHopProfile {
+            vendor: "cdn-a".to_string(),
+            cidrs: vec!["10.10.0.0/16".to_string()],
+            real_ip_headers: vec!["X-CDN-A-IP".to_string(), "X-Forwarded-For".to_string()],
+            trust_proxy_protocol: false,
+            ja4_passthrough_header: Some("X-CDN-JA4".to_string()),
+            cdn_strip_headers: vec![],
+        }])
+        .unwrap();
+
+        // Attacker injects their own X-Forwarded-For header line before CDN appends a second line.
+        let smuggled_xff = table.extract_client_ip(
+            IpAddr::V4(Ipv4Addr::new(10, 10, 1, 5)),
+            &[
+                ("X-Forwarded-For", "1.1.1.1"),
+                ("X-Forwarded-For", "198.51.100.77, 10.10.1.5"),
+            ],
+        );
+        assert_eq!(
+            smuggled_xff.client_ip,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))
+        );
+
+        // Conflicting duplicate single-IP headers or JA4 headers are rejected as ambiguous.
+        let smuggled_single = table.extract_client_ip(
+            IpAddr::V4(Ipv4Addr::new(10, 10, 1, 5)),
+            &[
+                ("X-CDN-A-IP", "1.1.1.1"),
+                ("X-CDN-A-IP", "198.51.100.88"),
+                ("X-CDN-JA4", "spoofed_ja4"),
+                ("X-CDN-JA4", "real_ja4"),
+                ("X-Forwarded-For", "198.51.100.88"),
+            ],
+        );
+        assert_eq!(
+            smuggled_single.client_ip,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))
+        );
+        assert_eq!(smuggled_single.ja4_passthrough, None);
+    }
+
+    #[test]
+    fn ipv6_and_fqdn_trailing_dot_host_normalization_and_validation() {
+        assert_eq!(normalize_host("[2001:DB8::1]:8443"), "[2001:db8::1]");
+        assert_eq!(normalize_host("API.Example.COM.:443"), "api.example.com");
+        assert_eq!(sni_hostname("API.Example.COM.:443"), "api.example.com");
+        assert_eq!(sni_hostname("[2001:db8::1]:8443"), "");
+        assert_eq!(sni_hostname("127.0.0.1:8080"), "");
     }
 }

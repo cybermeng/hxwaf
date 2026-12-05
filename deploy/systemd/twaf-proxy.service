@@ -13,8 +13,9 @@ NoNewPrivileges=true
 LimitNOFILE=1048576
 
 ExecStart=/usr/local/bin/twaf-proxy --config /etc/twaf/twaf.toml --lkg-path /var/lib/twaf/twaf.lkg.json
-# Graceful zero-downtime upgrade: new process inherits listening FDs over Unix socket.
-ExecReload=/usr/local/bin/twaf-proxy --upgrade --config /etc/twaf/twaf.toml --lkg-path /var/lib/twaf/twaf.lkg.json
+# Pingora graceful zero-downtime upgrade: signal old master (SIGQUIT) to listen on upgrade socket,
+# then spawn new daemonized master with --upgrade to inherit listening FDs seamlessly.
+ExecReload=/bin/sh -c '/bin/kill -QUIT $MAINPID && /usr/local/bin/twaf-proxy --upgrade --daemon --config /etc/twaf/twaf.toml --lkg-path /var/lib/twaf/twaf.lkg.json'
 KillMode=process
 TimeoutStopSec=90
 Restart=on-failure

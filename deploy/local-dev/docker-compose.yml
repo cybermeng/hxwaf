@@ -19,9 +19,9 @@ services:
     depends_on:
       - mock-upstream
     ports:
-      - "18088:8080"   # Direct origin port (tests Origin Cloaking block)
-      - "18443:8443"   # BoringSSL HTTPS/H2 port
-      - "19090:9090"   # Admin /metrics /readyz
+      - "127.0.0.1:18088:8080" # Direct origin port (tests Origin Cloaking block)
+      - "127.0.0.1:18443:8443" # BoringSSL HTTPS/H2 port
+      - "127.0.0.1:19090:9090" # Admin /metrics /readyz (loopback-only on host)
     volumes:
       - ./twaf.docker.toml:/etc/twaf/twaf.toml:ro
       - ./certs:/etc/twaf/certs:ro
@@ -38,7 +38,7 @@ services:
     depends_on:
       - twaf-proxy
     ports:
-      - "18101:80"     # Simulated CDN-A ingress (172.28.10.0/24)
+      - "127.0.0.1:18101:80" # Simulated CDN-A ingress (172.28.10.0/24)
     volumes:
       - ./cdn-sim/cdn-a.conf:/etc/nginx/conf.d/default.conf:ro
     networks:
@@ -50,7 +50,7 @@ services:
     depends_on:
       - twaf-proxy
     ports:
-      - "18102:80"     # Simulated CDN-B ingress (172.28.20.0/24)
+      - "127.0.0.1:18102:80" # Simulated CDN-B ingress (172.28.20.0/24)
     volumes:
       - ./cdn-sim/cdn-b.conf:/etc/nginx/conf.d/default.conf:ro
     networks:
@@ -62,7 +62,7 @@ services:
     depends_on:
       - twaf-proxy
     ports:
-      - "19091:9090"   # Prometheus UI
+      - "127.0.0.1:19091:9090" # Prometheus UI
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
     networks:

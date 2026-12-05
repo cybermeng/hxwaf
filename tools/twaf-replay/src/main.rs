@@ -14,6 +14,8 @@ use twaf_telemetry::FormatPreservingSanitizer;
 
 const MAGIC: &[u8; 4] = b"TWAF";
 const FORMAT_VERSION: u16 = 1;
+pub const MAX_META_LEN: usize = 64 * 1024;
+pub const MAX_BODY_LEN: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameMeta {
@@ -35,6 +37,12 @@ pub enum FrameError {
     InvalidMagic,
     #[error("unsupported frame version: {0}")]
     UnsupportedVersion(u16),
+    #[error("frame section '{section}' length {actual} exceeds limit {limit}")]
+    FrameTooLarge {
+        section: &'static str,
+        actual: usize,
+        limit: usize,
+    },
     #[error("i/o error: {0}")]
     Io(#[from] io::Error),
     #[error("metadata json error: {0}")]
@@ -43,6 +51,20 @@ pub enum FrameError {
 
 pub fn encode_frame<W: Write>(writer: &mut W, frame: &WireFrame) -> Result<(), FrameError> {
     let meta_bytes = serde_json::to_vec(&frame.meta)?;
+    if meta_bytes.len() > MAX_META_LEN {
+        return Err(FrameError::FrameTooLarge {
+            section: "meta",
+            actual: meta_bytes.len(),
+            limit: MAX_META_LEN,
+        });
+    }
+    if frame.raw_http.len() > MAX_BODY_LEN {
+        return Err(FrameError::FrameTooLarge {
+            section: "body",
+            actual: frame.raw_http.len(),
+            limit: MAX_BODY_LEN,
+        });
+    }
     let meta_len = meta_bytes.len() as u32;
     let body_len = frame.raw_http.len() as u32;
 
@@ -72,8 +94,22 @@ pub fn decode_frame<R: Read>(reader: &mut R) -> Result<WireFrame, FrameError> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf)?;
     let meta_len = u32::from_le_bytes(len_buf) as usize;
+    if meta_len > MAX_META_LEN {
+        return Err(FrameError::FrameTooLarge {
+            section: "meta",
+            actual: meta_len,
+            limit: MAX_META_LEN,
+        });
+    }
     reader.read_exact(&mut len_buf)?;
     let body_len = u32::from_le_bytes(len_buf) as usize;
+    if body_len > MAX_BODY_LEN {
+        return Err(FrameError::FrameTooLarge {
+            section: "body",
+            actual: body_len,
+            limit: MAX_BODY_LEN,
+        });
+    }
 
     let mut meta_bytes = vec![0u8; meta_len];
     reader.read_exact(&mut meta_bytes)?;
@@ -197,5 +233,23 @@ mod tests {
         let decoded = decode_frame(&mut io::Cursor::new(buf)).unwrap();
         assert_eq!(decoded, frame);
         assert_eq!(decoded.raw_http, sanitized);
+    }
+
+    #[test]
+    fn decode_rejects_oversized_length_headers_before_allocating() {
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(MAGIC);
+        crafted.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        crafted.extend_from_slice(&u32::MAX.to_le_bytes());
+        crafted.extend_from_slice(&0u32.to_le_bytes());
+
+        let err = decode_frame(&mut io::Cursor::new(crafted)).unwrap_err();
+        assert!(matches!(
+            err,
+            FrameError::FrameTooLarge {
+                section: "meta",
+                ..
+            }
+        ));
     }
 }

@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,7 +8,7 @@ use bytes::Bytes;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::*;
 use pingora::proxy::{ProxyHttp, Session};
-use twaf_config::UpstreamConfig;
+use twaf_config::{sni_hostname, UpstreamConfig};
 use twaf_normalize::{is_untrusted_internal_header, validate_header_limits, validate_headers};
 use twaf_telemetry::AccessLogRecord;
 
@@ -53,9 +53,14 @@ fn extract_peer_ip(session: &Session) -> IpAddr {
 
 fn extract_host(req: &RequestHeader) -> String {
     if let Some(h) = req.headers.get("host").and_then(|v| v.to_str().ok()) {
-        return h.to_string();
+        if !h.trim().is_empty() {
+            return h.to_string();
+        }
     }
-    req.uri.host().unwrap_or("").to_string()
+    req.uri
+        .authority()
+        .map(|a| a.as_str().to_string())
+        .unwrap_or_default()
 }
 
 fn prefers_json(req: &RequestHeader) -> bool {
@@ -83,6 +88,28 @@ fn extract_cookie_value(req: &RequestHeader, cookie_name: &str) -> Option<String
         }
     }
     None
+}
+
+async fn resolve_upstream_addr(addr: &str) -> Result<SocketAddr> {
+    if let Ok(sock) = addr.parse::<SocketAddr>() {
+        return Ok(sock);
+    }
+    tokio::net::lookup_host(addr)
+        .await
+        .map_err(|e| {
+            Error::because(
+                ErrorType::ConnectError,
+                format!("failed to resolve upstream '{addr}'"),
+                e,
+            )
+        })?
+        .next()
+        .ok_or_else(|| {
+            Error::explain(
+                ErrorType::ConnectError,
+                format!("upstream '{addr}' resolved to zero addresses"),
+            )
+        })
 }
 
 async fn send_early_response(
@@ -282,11 +309,12 @@ impl ProxyHttp for TwafProxy {
             .as_ref()
             .ok_or_else(|| Error::explain(ErrorType::InternalError, "no upstream selected"))?;
 
+        let peer_addr = resolve_upstream_addr(&upstream.addr).await?;
         let sni = upstream
             .sni
             .clone()
-            .unwrap_or_else(|| ctx.host.split(':').next().unwrap_or("").to_string());
-        let mut peer = HttpPeer::new(upstream.addr.as_str(), upstream.tls, sni);
+            .unwrap_or_else(|| sni_hostname(&ctx.host));
+        let mut peer = HttpPeer::new(peer_addr, upstream.tls, sni);
         peer.options.connection_timeout = Some(Duration::from_millis(upstream.connect_timeout_ms));
         peer.options.read_timeout = Some(Duration::from_millis(upstream.read_timeout_ms));
         peer.options.idle_timeout = Some(Duration::from_millis(upstream.idle_timeout_ms));
@@ -302,7 +330,10 @@ impl ProxyHttp for TwafProxy {
         let to_strip: Vec<String> = upstream_request
             .headers
             .keys()
-            .filter(|k| is_untrusted_internal_header(k.as_str()))
+            .filter(|k| {
+                is_untrusted_internal_header(k.as_str())
+                    || k.as_str().eq_ignore_ascii_case("x-real-ip")
+            })
             .map(|k| k.as_str().to_string())
             .collect();
         for name in to_strip {

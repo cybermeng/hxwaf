@@ -2,13 +2,14 @@
 
 use std::fs;
 use std::io::Write;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use twaf_core::{BackendProfile, CompatProfile};
 
-use crate::{OriginCloakingConfig, TrustedHopProfile};
+use crate::{OriginCloakingConfig, OriginCloakingEvaluator, TrustedHopProfile, TrustedHopTable};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TlsListenConfig {
@@ -123,15 +124,74 @@ pub enum ConfigSource {
     LkgFallback,
 }
 
+/// Normalizes an HTTP `Host` / `:authority` header value (strips port, preserves IPv6 brackets,
+/// strips trailing FQDN dot, and lowercases ASCII).
+pub fn normalize_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let host_part = if trimmed.starts_with('[') {
+        match trimmed.find(']') {
+            Some(end) => &trimmed[..=end],
+            None => trimmed,
+        }
+    } else if trimmed.bytes().filter(|&b| b == b':').count() == 1 {
+        trimmed.split(':').next().unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    host_part.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Extracts a DNS hostname suitable for TLS SNI (returns empty string for IPv4/IPv6 literals per RFC 6066).
+pub fn sni_hostname(raw_host: &str) -> String {
+    let norm = normalize_host(raw_host);
+    if norm.is_empty() || norm.starts_with('[') || norm.parse::<IpAddr>().is_ok() {
+        String::new()
+    } else {
+        norm
+    }
+}
+
+fn validate_host_port(addr: &str) -> Result<(), String> {
+    let trimmed = addr.trim();
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        if sa.port() == 0 {
+            return Err(format!("port must be non-zero in '{addr}'"));
+        }
+        return Ok(());
+    }
+    if trimmed.starts_with('[') {
+        return Err(format!("invalid bracketed IPv6 socket address '{addr}'"));
+    }
+    let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+        return Err(format!("missing ':port' in '{addr}'"));
+    };
+    if host.is_empty()
+        || host.contains(':')
+        || host.bytes().any(|b| b.is_ascii_whitespace() || b == b'/')
+    {
+        return Err(format!("invalid upstream host in '{addr}'"));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("invalid port in '{addr}'"))?;
+    if port == 0 {
+        return Err(format!("port must be non-zero in '{addr}'"));
+    }
+    Ok(())
+}
+
 impl ProxyConfig {
     /// Resolves route using exact/wildcard Host + longest `path_prefix` match.
     pub fn resolve_route(&self, host: &str, path: &str) -> Option<&RouteConfig> {
-        let clean_host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+        let clean_host = normalize_host(host);
         let clean_path = if path.is_empty() { "/" } else { path };
 
         let mut best: Option<(usize, usize, &RouteConfig)> = None;
         for route in &self.routes {
-            let route_host = route.host.to_ascii_lowercase();
+            let route_host = normalize_host(&route.host);
             let host_specificity = if route_host == clean_host {
                 2
             } else if route_host == "*" {
@@ -154,17 +214,56 @@ impl ProxyConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigLoadError> {
-        if self.listen.trim().is_empty() {
+        if self.listen.parse::<SocketAddr>().is_err() {
+            return Err(ConfigLoadError::Validation(format!(
+                "listen '{}' must be a valid IP:port socket address",
+                self.listen
+            )));
+        }
+        if self.admin_listen.parse::<SocketAddr>().is_err() {
+            return Err(ConfigLoadError::Validation(format!(
+                "admin_listen '{}' must be a valid IP:port socket address",
+                self.admin_listen
+            )));
+        }
+        if let Some(tls) = &self.tls {
+            if tls.listen.parse::<SocketAddr>().is_err() {
+                return Err(ConfigLoadError::Validation(format!(
+                    "tls.listen '{}' must be a valid IP:port socket address",
+                    tls.listen
+                )));
+            }
+            if tls.cert_path.trim().is_empty() || tls.key_path.trim().is_empty() {
+                return Err(ConfigLoadError::Validation(
+                    "tls.cert_path and tls.key_path must not be empty".to_string(),
+                ));
+            }
+        }
+        if self.max_header_bytes < 1024 {
             return Err(ConfigLoadError::Validation(
-                "listen must not be empty".to_string(),
+                "max_header_bytes must be at least 1024".to_string(),
             ));
         }
+
+        TrustedHopTable::compile(&self.trusted_hops)
+            .map_err(|e| ConfigLoadError::Validation(e.to_string()))?;
+        OriginCloakingEvaluator::compile(
+            &self.origin_cloaking.allowed_cdn_cidrs,
+            &self.origin_cloaking.never_drop_infrastructure_cidrs,
+        )
+        .map_err(|e| ConfigLoadError::Validation(e.to_string()))?;
+
         if self.routes.is_empty() {
             return Err(ConfigLoadError::Validation(
                 "at least one route must be configured".to_string(),
             ));
         }
         for route in &self.routes {
+            if route.id.trim().is_empty() || route.host.trim().is_empty() {
+                return Err(ConfigLoadError::Validation(
+                    "route id and host must not be empty".to_string(),
+                ));
+            }
             if route.upstreams.is_empty() {
                 return Err(ConfigLoadError::Validation(format!(
                     "route '{}' must have at least one upstream",
@@ -176,6 +275,14 @@ impl ProxyConfig {
                     "route '{}' path_prefix must start with '/'",
                     route.id
                 )));
+            }
+            for up in &route.upstreams {
+                validate_host_port(&up.addr).map_err(|reason| {
+                    ConfigLoadError::Validation(format!(
+                        "route '{}' upstream invalid: {reason}",
+                        route.id
+                    ))
+                })?;
             }
         }
         Ok(())

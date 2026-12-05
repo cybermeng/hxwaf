@@ -121,7 +121,14 @@ impl TrustedHopTable {
         let norm_peer = normalize_ip(peer_ip);
         let Some(hop) = self.match_peer(norm_peer) else {
             let has_forwarded = headers.iter().any(|(k, _)| {
-                k.eq_ignore_ascii_case("x-forwarded-for") || k.eq_ignore_ascii_case("x-real-ip")
+                k.eq_ignore_ascii_case("x-forwarded-for")
+                    || k.eq_ignore_ascii_case("x-real-ip")
+                    || k.eq_ignore_ascii_case("forwarded")
+                    || self.hops.iter().any(|h| {
+                        h.real_ip_headers
+                            .iter()
+                            .any(|hdr| k.eq_ignore_ascii_case(hdr))
+                    })
             });
             return ClientIpResolution {
                 peer_ip: norm_peer,
@@ -135,23 +142,32 @@ impl TrustedHopTable {
         let ja4_passthrough = hop
             .ja4_passthrough_header
             .as_deref()
-            .and_then(|hdr| find_header(headers, hdr))
-            .map(|s| s.trim().to_string())
+            .and_then(|hdr| find_unambiguous_single_header(headers, hdr))
+            .map(ToString::to_string)
             .filter(|s| !s.is_empty());
 
         for hdr_name in &hop.real_ip_headers {
-            if let Some(raw_val) = find_header(headers, hdr_name) {
-                if hdr_name.eq_ignore_ascii_case("x-forwarded-for") || raw_val.contains(',') {
-                    if let Some(ip) = self.strip_xff_right_to_left(raw_val) {
-                        return ClientIpResolution {
-                            peer_ip: norm_peer,
-                            client_ip: ip,
-                            cdn_vendor: Some(hop.vendor.clone()),
-                            ja4_passthrough,
-                            untrusted_forwarded_ignored: false,
-                        };
-                    }
-                } else if let Ok(ip) = raw_val.trim().parse::<IpAddr>() {
+            let values = collect_header_values(headers, hdr_name);
+            if values.is_empty() {
+                continue;
+            }
+            if hdr_name.eq_ignore_ascii_case("x-forwarded-for")
+                || values.iter().any(|v| v.contains(','))
+            {
+                // RFC 9110 §5.3: combine multiple XFF header lines in wire order before right-to-left walk,
+                // preventing attacker-prepended duplicate X-Forwarded-For header smuggling.
+                let combined = values.join(", ");
+                if let Some(ip) = self.strip_xff_right_to_left(&combined) {
+                    return ClientIpResolution {
+                        peer_ip: norm_peer,
+                        client_ip: ip,
+                        cdn_vendor: Some(hop.vendor.clone()),
+                        ja4_passthrough,
+                        untrusted_forwarded_ignored: false,
+                    };
+                }
+            } else if let Some(unambiguous) = unambiguous_slice_value(&values) {
+                if let Ok(ip) = unambiguous.parse::<IpAddr>() {
                     return ClientIpResolution {
                         peer_ip: norm_peer,
                         client_ip: normalize_ip(ip),
@@ -190,11 +206,29 @@ impl TrustedHopTable {
     }
 }
 
-fn find_header<'a>(headers: &[(&'a str, &'a str)], target: &str) -> Option<&'a str> {
+fn collect_header_values<'a>(headers: &[(&'a str, &'a str)], target: &str) -> Vec<&'a str> {
     headers
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(target))
+        .filter(|(k, _)| k.eq_ignore_ascii_case(target))
         .map(|(_, v)| *v)
+        .collect()
+}
+
+fn unambiguous_slice_value<'a>(values: &[&'a str]) -> Option<&'a str> {
+    let first = values.first()?.trim();
+    if values.iter().all(|v| v.trim() == first) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+fn find_unambiguous_single_header<'a>(
+    headers: &[(&'a str, &'a str)],
+    target: &str,
+) -> Option<&'a str> {
+    let vals = collect_header_values(headers, target);
+    unambiguous_slice_value(&vals)
 }
 
 /// Origin Cloaking evaluator rejecting direct origin bypasses from non-CDN peers.

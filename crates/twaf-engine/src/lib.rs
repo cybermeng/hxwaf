@@ -90,7 +90,9 @@ impl PipelineEngine {
             };
         }
 
-        let total_score: u32 = signals.iter().map(|s| s.score).sum();
+        let total_score: u32 = signals
+            .iter()
+            .fold(0u32, |acc, s| acc.saturating_add(s.score));
         if total_score >= self.anomaly_threshold {
             Decision {
                 action: Action::Block,
@@ -166,5 +168,41 @@ mod tests {
         let d3 = engine.evaluate(&ctx, &mut b3, FailurePolicy::FailClosed, false);
         assert_eq!(d3.action, Action::Pass);
         assert_eq!(d3.reason, "clean");
+    }
+
+    struct MaxScoreDetector;
+    impl Detector for MaxScoreDetector {
+        fn name(&self) -> &'static str {
+            "max-score"
+        }
+
+        fn inspect(&self, _ctx: &RequestContext, _budget: &mut CooperativeBudget) -> Vec<Signal> {
+            vec![
+                Signal {
+                    source: "r1".to_string(),
+                    score: u32::MAX - 1,
+                    confidence: 1.0,
+                    field: "query".to_string(),
+                    evidence: "test".to_string(),
+                },
+                Signal {
+                    source: "r2".to_string(),
+                    score: 100,
+                    confidence: 1.0,
+                    field: "query".to_string(),
+                    evidence: "test".to_string(),
+                },
+            ]
+        }
+    }
+
+    #[test]
+    fn score_accumulation_saturates_without_overflow() {
+        let mut engine = PipelineEngine::new(3, 10);
+        engine.register(Arc::new(MaxScoreDetector));
+        let mut budget = CooperativeBudget::new(100, Duration::from_secs(1), 16);
+        let decision = engine.evaluate(&dummy_ctx(), &mut budget, FailurePolicy::FailOpen, false);
+        assert_eq!(decision.action, Action::Block);
+        assert_eq!(decision.total_score, u32::MAX);
     }
 }

@@ -7,12 +7,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use pingora::listeners::tls::TlsSettings;
 use pingora::prelude::*;
 use pingora::services::background::GenBackgroundService;
 use twaf_config::{load_config_with_lkg, ConfigSource, HealthState};
 use twaf_core::{detect_runtime_profile, OverloadLevel};
-use twaf_proxy::{AdminBackgroundService, SharedState, TwafProxy};
+use twaf_proxy::{build_tls_settings, AdminBackgroundService, SharedState, TwafProxy};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -149,16 +148,13 @@ fn main() -> ExitCode {
     proxy_service.add_tcp(&listen_addr);
 
     if let Some(tls) = tls_cfg {
-        let mut tls_settings = match TlsSettings::intermediate(&tls.cert_path, &tls.key_path) {
+        let tls_settings = match build_tls_settings(&tls) {
             Ok(s) => s,
             Err(err) => {
-                eprintln!("fatal: TLS init failed: {err}");
+                eprintln!("fatal: {err}");
                 return ExitCode::FAILURE;
             }
         };
-        if tls.enable_h2 {
-            tls_settings.enable_h2();
-        }
         proxy_service.add_tls_with_settings(&tls.listen, None, tls_settings);
     }
 

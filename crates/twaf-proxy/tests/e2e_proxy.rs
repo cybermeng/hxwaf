@@ -289,7 +289,16 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
     );
     assert!(parsed["headers"].get("x-twaf-internal-auth").is_none());
 
-    // 2. Strict compat profile rejects underscore header with 400.
+    // 2. Multi-header X-Forwarded-For smuggling attempt is defeated on live Pingora wire.
+    let (status, _, body) = send_http_request(
+        &proxy_addr,
+        "GET /v1/xff-smuggle HTTP/1.1\r\nHost: API.EXAMPLE.COM.\r\nX-Forwarded-For: 1.1.1.1\r\nX-Forwarded-For: 198.51.100.99, 127.0.0.1\r\nX-Real-IP: 2.2.2.2\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+    let smuggle_parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(smuggle_parsed["headers"]["x-real-ip"], "198.51.100.99");
+
+    // 3. Strict compat profile rejects underscore header with 400.
     let (status, resp_hdrs, _) = send_http_request(
         &proxy_addr,
         "GET /v1/strict HTTP/1.1\r\nHost: strict.example.com\r\nX_Legacy: 1\r\nConnection: close\r\n\r\n",
@@ -297,7 +306,7 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
     assert_eq!(status, 400);
     assert!(resp_hdrs.contains_key("x-twaf-request-id"));
 
-    // 3. Origin Cloaking blocks direct non-CDN peer on cloaked.example.com with JSON 403.
+    // 4. Origin Cloaking blocks direct non-CDN peer on cloaked.example.com with JSON 403.
     let (status, resp_hdrs, body) = send_http_request(
         &proxy_addr,
         "GET /secret HTTP/1.1\r\nHost: cloaked.example.com\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
@@ -307,7 +316,7 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
     let err_json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(err_json["error"], "origin_cloaking_denied");
 
-    // 4. SSE streaming passthrough works end-to-end.
+    // 5. SSE streaming passthrough works end-to-end.
     let (status, resp_hdrs, body) = send_http_request(
         &proxy_addr,
         "GET /sse HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n",
@@ -319,11 +328,28 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
     assert!(body.contains("data: chunk-1"));
     assert!(body.contains("data: chunk-2"));
 
-    // 5. `/readyz` stays 200 even under L3Survival overload, and /metrics exports expected counters.
+    // 6. `/readyz` stays 200 under L3Survival overload, flips to 503 during `/admin/drain`, and /metrics exports expected counters.
     state.set_overload_level(OverloadLevel::L3Survival);
     let (status, _, _) = send_http_request(
         &admin_addr,
         "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+
+    let (status, _, drain_body) = send_http_request(
+        &admin_addr,
+        "POST /admin/drain?enabled=true HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+    assert!(drain_body.contains("\"draining\":true"));
+    let (status, _, _) = send_http_request(
+        &admin_addr,
+        "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 503);
+    let (status, _, _) = send_http_request(
+        &admin_addr,
+        "POST /admin/drain?enabled=false HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     );
     assert_eq!(status, 200);
 
@@ -336,7 +362,7 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
     assert!(metrics_text.contains("twaf_framing_rejected_total 1"));
     assert!(metrics_text.contains("twaf_overload_level 3"));
 
-    // 6. Live Fail-Open Kill Switch allows previously blocked Origin Cloaking request to pass with 200.
+    // 7. Live Fail-Open Kill Switch allows previously blocked Origin Cloaking request to pass with 200.
     let (status, _, fo_body) = send_http_request(
         &admin_addr,
         "POST /admin/fail-open?enabled=true HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",

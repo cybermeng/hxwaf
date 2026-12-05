@@ -137,4 +137,70 @@ mod tests {
         }
         assert!(metrics.telemetry_dropped_access_log.load(Ordering::Relaxed) > 0);
     }
+
+    #[derive(Clone, Default)]
+    struct SharedVecWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for SharedVecWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn burst_access_logs_preserve_every_record_without_loss() {
+        let metrics = Arc::new(MetricsRegistry::new("Full"));
+        let sink = SharedVecWriter::default();
+        let out_buf = Arc::clone(&sink.0);
+        let logger = AsyncAccessLogger::with_writer(256, sink, Arc::clone(&metrics));
+
+        for i in 0..100u64 {
+            logger.log(AccessLogRecord {
+                ts_ms: i,
+                request_id: format!("burst-{i}"),
+                traceparent: None,
+                peer_ip: "127.0.0.1".to_string(),
+                client_ip: "198.51.100.1".to_string(),
+                cdn_vendor: Some("cdn-a".to_string()),
+                host: "api.example.com".to_string(),
+                method: "GET".to_string(),
+                path: "/items".to_string(),
+                status: 200,
+                action: "pass".to_string(),
+                reason: "ok".to_string(),
+                upstream: Some("127.0.0.1:18080".to_string()),
+                duration_us: 42,
+                fail_open: false,
+            });
+        }
+        // Drop sender and wait briefly for background worker to drain and exit cleanly.
+        drop(logger);
+        for _ in 0..40 {
+            if out_buf
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+                == 100
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            metrics.telemetry_dropped_access_log.load(Ordering::Relaxed),
+            0
+        );
+        let written = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 100);
+        assert!(lines[0].contains("\"burst-0\""));
+        assert!(lines[1].contains("\"burst-1\""));
+        assert!(lines[99].contains("\"burst-99\""));
+    }
 }

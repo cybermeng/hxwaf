@@ -9,9 +9,15 @@ use twaf_core::CompatProfile;
 pub enum FramingError {
     #[error("conflicting duplicate Content-Length headers")]
     ConflictingContentLength,
+    #[error("invalid Content-Length value")]
+    InvalidContentLength,
+    #[error("invalid or unsupported Transfer-Encoding header")]
+    InvalidTransferEncoding,
     #[error("Content-Length and Transfer-Encoding cannot coexist")]
     ContentLengthWithTransferEncoding,
-    #[error("illegal CRLF or NUL byte in header")]
+    #[error("invalid HTTP header name")]
+    InvalidHeaderName,
+    #[error("illegal control byte in header")]
     IllegalControlByte,
     #[error("header name contains underscore in Strict compat profile")]
     UnderscoreHeaderRejected,
@@ -42,6 +48,27 @@ pub fn is_untrusted_internal_header(name: &str) -> bool {
         || lower == "x-waf-inspected"
 }
 
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
 /// Validates HTTP headers against hard anti-smuggling invariants plus configurable CompatProfile rules.
 pub fn validate_headers(
     headers: &[(&str, &str)],
@@ -51,16 +78,25 @@ pub fn validate_headers(
     let mut seen_te = false;
 
     for &(name, value) in headers {
-        if name.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
-            || value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+        if name.bytes().any(|b| b < 0x20 || b == 0x7F)
+            || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F)
         {
             return Err(FramingError::IllegalControlByte);
+        }
+        if name.is_empty() || !name.bytes().all(is_tchar) {
+            return Err(FramingError::InvalidHeaderName);
         }
         if compat == CompatProfile::Strict && name.contains('_') {
             return Err(FramingError::UnderscoreHeaderRejected);
         }
         if name.eq_ignore_ascii_case("content-length") {
             let trimmed = value.trim();
+            if trimmed.is_empty()
+                || !trimmed.bytes().all(|b| b.is_ascii_digit())
+                || trimmed.parse::<u64>().is_err()
+            {
+                return Err(FramingError::InvalidContentLength);
+            }
             match seen_cl {
                 Some(prev) if prev != trimmed => {
                     return Err(FramingError::ConflictingContentLength)
@@ -70,6 +106,22 @@ pub fn validate_headers(
             }
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             seen_te = true;
+            let codings: Vec<&str> = value.split(',').map(str::trim).collect();
+            let chunked_count = codings
+                .iter()
+                .filter(|c| c.eq_ignore_ascii_case("chunked"))
+                .count();
+            if codings.is_empty()
+                || codings
+                    .iter()
+                    .any(|c| c.is_empty() || !c.bytes().all(is_tchar))
+                || chunked_count != 1
+                || !codings
+                    .last()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("chunked"))
+            {
+                return Err(FramingError::InvalidTransferEncoding);
+            }
         }
     }
 
@@ -159,6 +211,35 @@ mod tests {
         assert_eq!(
             validate_headers(&dup_cl, CompatProfile::Balanced),
             Err(FramingError::ConflictingContentLength)
+        );
+
+        for bad_cl in ["+5", "-1", "5, 5", "5abc", ""] {
+            assert_eq!(
+                validate_headers(&[("Content-Length", bad_cl)], CompatProfile::Balanced),
+                Err(FramingError::InvalidContentLength)
+            );
+        }
+
+        for bad_te in ["", "cow", "chunked, chunked", "chunked, gzip"] {
+            assert_eq!(
+                validate_headers(&[("Transfer-Encoding", bad_te)], CompatProfile::Balanced),
+                Err(FramingError::InvalidTransferEncoding)
+            );
+        }
+        assert_eq!(
+            validate_headers(
+                &[("Transfer-Encoding", "gzip, chunked")],
+                CompatProfile::Balanced
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_headers(&[("Content-Length ", "5")], CompatProfile::Balanced),
+            Err(FramingError::InvalidHeaderName)
+        );
+        assert_eq!(
+            validate_headers(&[("X-Test", "abc\x7f")], CompatProfile::Balanced),
+            Err(FramingError::IllegalControlByte)
         );
     }
 
