@@ -1,0 +1,26 @@
+# ADR-0003：多模式匹配采用 Vectorscan + 线性时间正则
+
+- 状态：提议
+- 日期：2026-12-05
+
+## 背景
+每个请求需对多个字段匹配数千条特征；回溯正则存在 ReDoS 风险；Intel Hyperscan 自 5.5 起转为闭源专有许可。
+
+## 决策
+1. 主多模式引擎采用 **Vectorscan**（Hyperscan 5.4 的 BSD 开源分支，支持 x86 与 ARM）。
+2. 采用 **预过滤 + 确认** 模式：Vectorscan 单遍扫描得到候选规则，再执行完整表达式。
+3. 单条正则与兜底匹配采用 `regex-automata`（线性时间），DSL 编译期拒绝反向引用、环视等非线性构造。
+4. Vectorscan 封装在独立 FFI crate，提供纯 Rust 后端用于降级与差分测试。
+5. 匹配库由控制面按平台预编译，数据面校验平台后加载，失败时后台本地编译。
+
+## 后果
+- 需维护 FFI 安全封装，并对其进行 ASan/Fuzz 测试。
+- 匹配库编译耗时与内存需纳入策略包发布预算。
+- 部分 CRS 正则需改写为线性时间等价形式。
+
+## 备选方案
+- 纯 `regex-automata`/Aho-Corasick：无 FFI，但超大规则集下性能低于 Vectorscan。
+- Intel Hyperscan ≥ 5.5：许可不可接受。
+
+## 复审触发
+Vectorscan 维护停滞；出现性能相当的纯 Rust 多正则引擎。

@@ -1,25 +1,37 @@
 # TWAF — 面向大流量互联网企业的新一代 WAAP / WAF 系统
 
-**TWAF** 是面向高并发、低延迟敏感、零宕机要求的大流量互联网企业打造的新一代 **WAAP（Web Application and API Protection）** 系统。
+**TWAF** 面向高并发、低延迟敏感、零宕机要求的大流量互联网企业，提供 Web、API、Bot 与 AI 应用的一体化防护（WAAP）。
 
-本项目摒弃传统“Nginx + 正则黑名单”架构的扩展性与性能瓶颈，采用 **eBPF/XDP 内核卸载 + Rust/Pingora 高性能数据面 + 强类型 DSL/Vectorscan/AST 语义检测 + Go 控制面 + 解耦式异步分析/AI 护栏** 的前沿技术路线，并以 **“最小可用集（MVP）起步、每个小版本均可在生产环境安全验证”** 的工程原则持续演进。
+技术路线：**eBPF/XDP 内核卸载 + Rust/Pingora 数据面 + 强类型 DSL/Vectorscan/语义检测 + 后量子 TLS 与 JA4 指纹 + Go 控制面 + 异步分析与 AI 面**。
+交付原则：**从最小可用集起步，每个小版本都可以在生产环境安全验证**。
 
 ## 核心设计理念
 
-1. **性能与稳定性优先**：数据面零 GC、多线程异步共享全局连接池，严格执行请求预算与全局自动 Fail-Open，绝不让 WAF 成为全站雪崩单点。
-2. **数据面与控制面彻底解耦**：控制面、日志链路、外部缓存或 AI 分析面全挂时，数据面依靠本地内存快照 100% 稳定转发与防护。
-3. **纵深分层防护**：从内核态 L3/L4 极速丢包（eBPF/XDP）、L7 高速精准过滤（Wirefilter DSL）与无回溯多模扫描（Vectorscan），到协议指纹（JA4+）、语法语义（AST）及旁路 AI 意图识别，层层过滤且互不阻塞。
-4. **可灰度、可回滚、可验证**：坚持 **离线流量回放 → Shadow 观察 → 比例灰度 → 全量 Block** 的发布闭环，保障每一个小版本在真实大流量下的安全性与低误报。
+1. **稳定性优先**：严格请求预算、分级失败策略、过载分级降级，WAF 绝不成为全站故障点。
+2. **数据面独立**：控制面、日志链路、AI 面全部失效时，数据面依靠本地 LKG 持续转发与防护。
+3. **纵深分层**：内核态丢包 → 名单与限流 → 预过滤/确认式规则匹配 → 语义检测 → 指纹与行为 → 旁路 AI。
+4. **可灰度、可回滚、可审计**：回放 → Shadow → 金丝雀 Cell → 分波次 → 全量，三轨独立发布。
+5. **持续保持前沿**：技术雷达季度复审，关键决策以 ADR 记录。
 
-## 项目文档
+## 文档索引
 
-- [技术路线与系统架构设计 (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)
-- [长期分阶段演进路线图 (`docs/ROADMAP.md`)](docs/ROADMAP.md)
+| 文档 | 内容 |
+| :--- | :--- |
+| [技术路线与总体架构](docs/ARCHITECTURE.md) | 路线对比、技术拼图、总体架构、工程铁律 |
+| [技术架构](docs/TECHNICAL_ARCHITECTURE.md) | NFR、组件、流水线、规则引擎、分发、扩展性、降级、自身安全、基准规范 |
+| [部署架构](docs/DEPLOYMENT.md) | 接入模式、全局拓扑、Cell、L4、节点规格、容量规划、发布流水线、接入流程 |
+| [运维手册](docs/OPERATIONS.md) | SLO、指标、日志、告警、Kill Switch、Runbook、变更管理、演练 |
+| [路线图](docs/ROADMAP.md) | M0 ~ v1.0 分版本范围、生产验证、验收门禁与回滚方案 |
+| [技术雷达](docs/TECH_RADAR.md) | Adopt / Trial / Assess / Hold 与复审机制 |
+| [架构决策记录](docs/adr/README.md) | 关键技术决策 |
+| [文档审核报告](docs/REVIEW-2026-12.md) | 首版文档审核发现与修订记录 |
 
-## 待确认的初始架构决策（启动 `v0.1` 前）
+## 待确认的关键决策
 
-| 决策项 | 可选方案 | 推荐默认项 |
-| :--- | :--- | :--- |
-| **1. 数据面核心技术栈** | Rust + Pingora / Envoy + Proxy-Wasm | **Rust + Pingora**（极致单机性能、P99 延迟可控、无跨 ABI 拷贝开销） |
-| **2. `v0.1` 首批生产验证形态** | Inline 透明反向代理 / 旁路镜像流量消费（Mirror/TAP） | **Inline 透明反向代理（配合全局一键 Fail-Open + 1% 灰度）**，或先双轨镜像压测 |
-| **3. 控制面开发语言** | Go / 全栈 Rust | **Go**（生态成熟、k8s/gRPC/xDS 开发与多团队协作效率高） |
+| 决策项 | 可选方案 | 推荐默认项 | ADR |
+| :--- | :--- | :--- | :--- |
+| 数据面技术栈 | Rust + Pingora / Envoy + Proxy-Wasm | **Rust + Pingora** | [0001](docs/adr/0001-data-plane-rust-pingora.md) |
+| v0.1 首批验证形态 | 透明反向代理 / 旁路镜像 | **先镜像烤机，再 1% 透明接入** | [部署 §2](docs/DEPLOYMENT.md#2-接入位置与部署模式) |
+| 控制面语言 | Go / 全栈 Rust | **Go（DSL 编译器保持 Rust 单一实现）** | [0004](docs/adr/0004-control-plane-and-distribution.md) |
+| 是否有对外商业化计划 | 是 / 否 | 影响 JA4+ 许可策略 | [0006](docs/adr/0006-fingerprint-licensing.md) |
+| 前置 CDN 情况 | 有 / 无 / 部分 | 影响真实 IP 与指纹采集方案 | [部署 §2.1](docs/DEPLOYMENT.md#21-前置-cdn-时的关键注意事项) |
