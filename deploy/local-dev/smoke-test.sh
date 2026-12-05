@@ -23,12 +23,12 @@ assert_contains_icase() {
   fi
 }
 
-echo "[1/13] Checking /livez and /readyz..."
+echo "[1/14] Checking /livez and /readyz..."
 livez_code="$(curl -s -o /dev/null -w '%{http_code}' "${ADMIN_URL}/livez")"
 readyz_code="$(curl -s -o /dev/null -w '%{http_code}' "${ADMIN_URL}/readyz")"
 [[ "${livez_code}" == "200" && "${readyz_code}" == "200" ]]
 
-echo "[2/13] Checking HTTP proxy forwarding, right-to-left XFF & internal header stripping..."
+echo "[2/14] Checking HTTP proxy forwarding, right-to-left XFF & internal header stripping..."
 resp_http="$(curl -sS -i -H "Host: api.example.com" \
   -H "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" \
   -H "X-CDN-B-IP: 9.9.9.9" \
@@ -45,26 +45,26 @@ if printf '%s' "${resp_http}" | tr '[:upper:]' '[:lower:]' | grep -q "x-hxwaf-in
   exit 1
 fi
 
-echo "[3/13] Checking BoringSSL TLS 1.3 + HTTP/2 forwarding..."
+echo "[3/15] Checking BoringSSL TLS 1.3 + HTTP/2 forwarding..."
 resp_h2="$(curl -skS -i --http2 -H "Host: api.example.com" "${HTTPS_URL}/v1/h2")"
 assert_contains_icase "${resp_h2}" "HTTP/2 200" "https-h2-status"
 assert_contains_icase "${resp_h2}" "x-hxwaf-request-id:" "https-h2-request-id"
 
-echo "[4/13] Checking Strict compat profile rejects underscore header..."
+echo "[4/15] Checking Strict compat profile rejects underscore header..."
 strict_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: strict.example.com" -H "X_Legacy: 1" "${HTTP_URL}/v1/strict")"
 [[ "${strict_code}" == "400" ]]
 
-echo "[5/13] Checking Origin Cloaking blocks non-CDN peer with JSON 403..."
+echo "[5/15] Checking Origin Cloaking blocks non-CDN peer with JSON 403..."
 cloaked_resp="$(curl -sS -i -H "Host: cloaked.example.com" -H "Accept: application/json" "${HTTP_URL}/secret")"
 assert_contains_icase "${cloaked_resp}" "403 Forbidden" "origin-cloaking-403"
 assert_contains_icase "${cloaked_resp}" '"error":"origin_cloaking_denied"' "origin-cloaking-json"
 
-echo "[6/13] Checking SSE zero-buffer streaming..."
+echo "[6/15] Checking SSE zero-buffer streaming..."
 sse_resp="$(curl -sS -N -H "Host: api.example.com" "${HTTP_URL}/sse")"
 assert_contains_icase "${sse_resp}" "data: chunk-1" "sse-chunk-1"
 assert_contains_icase "${sse_resp}" "data: chunk-3" "sse-chunk-3"
 
-echo "[7/13] Checking v0.2 DSL Enforce block (Host+Path+Method) & Shadow mode passthrough..."
+echo "[7/15] Checking v0.2 DSL Enforce block (Host+Path+Method) & Shadow mode passthrough..."
 dsl_block_resp="$(curl -sS -i -H "Host: api.example.com" -H "User-Agent: sqlmap/1.8" -H "Accept: application/json" "${HTTP_URL}/admin/users")"
 assert_contains_icase "${dsl_block_resp}" "403 Forbidden" "v02-dsl-block"
 assert_contains_icase "${dsl_block_resp}" "v02-admission-admin-scanner" "v02-dsl-rule-id"
@@ -75,7 +75,7 @@ dsl_scope_pass="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: api.example.c
 shadow_pass="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: api.example.com" "${HTTP_URL}/.env")"
 [[ "${shadow_pass}" == "200" ]]
 
-echo "[8/13] Checking Mode E External Authz (/authz)..."
+echo "[8/15] Checking Mode E External Authz (/authz)..."
 authz_block="$(curl -sS -i -H "X-Original-Host: api.example.com" -H "X-Original-Method: POST" -H "X-Original-URI: /admin/users" -H "User-Agent: sqlmap/1.8" "${ADMIN_URL}/authz")"
 assert_contains_icase "${authz_block}" "403 Forbidden" "mode-e-authz-block"
 assert_contains_icase "${authz_block}" "x-hxwaf-decision: block" "mode-e-decision-hdr"
@@ -84,7 +84,7 @@ authz_shadow="$(curl -sS -i -H "X-Original-Host: api.example.com" -H "X-Original
 assert_contains_icase "${authz_shadow}" "200 OK" "mode-e-authz-shadow"
 assert_contains_icase "${authz_shadow}" "x-hxwaf-decision: shadow_block" "mode-e-shadow-hdr"
 
-echo "[9/13] Checking v2 signed bundle hot-swap & poison v3 bundle rejection..."
+echo "[9/15] Checking v2 signed bundle hot-swap & poison v3 bundle rejection..."
 "${HXWAFCTL_BIN}" bundle sign \
   --rules-dir "${REPO_ROOT}/rules/examples" \
   --version 2 \
@@ -109,7 +109,7 @@ fi
 status_after_poison="$("${HXWAFCTL_BIN}" status --admin "${ADMIN_URL}")"
 assert_contains_icase "${status_after_poison}" '"policy_version":2' "poison-kept-v2"
 
-echo "[10/13] Checking emergency IP ban via hxwafctl + Never-Drop protection..."
+echo "[10/15] Checking emergency IP ban via hxwafctl + Never-Drop protection..."
 if "${HXWAFCTL_BIN}" emergency-ban --admin "${ADMIN_URL}" --cidr 10.10.1.5 --ttl 60 --reason bad-test >/dev/null 2>&1; then
   echo "FAIL [never-drop]: emergency ban on CDN CIDR was not rejected"
   exit 1
@@ -119,7 +119,7 @@ ban_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: api.example.com" -H
 [[ "${ban_code}" == "403" ]]
 "${HXWAFCTL_BIN}" emergency-clear --admin "${ADMIN_URL}" >/dev/null
 
-echo "[11/13] Checking Prometheus /metrics..."
+echo "[11/14] Checking Prometheus /metrics..."
 metrics_body="$(curl -sS "${ADMIN_URL}/metrics")"
 assert_contains_icase "${metrics_body}" "hxwaf_origin_cloaking_blocked_total 1" "metrics-cloaking"
 assert_contains_icase "${metrics_body}" "hxwaf_framing_rejected_total 1" "metrics-framing"
@@ -130,17 +130,30 @@ assert_contains_icase "${metrics_body}" "hxwaf_policy_blocks_total" "metrics-pol
 assert_contains_icase "${metrics_body}" "hxwaf_policy_shadow_hits_total" "metrics-policy-shadow"
 assert_contains_icase "${metrics_body}" "hxwaf_emergency_blocks_total 1" "metrics-emergency-blocks"
 
-echo "[12/13] Checking graceful /admin/drain readiness toggle via hxwafctl..."
+echo "[12/14] Checking v0.3 GCRA rate limit (429 + Retry-After) & L3 overload degradation..."
+curl -s -o /dev/null -H "Host: api.example.com" -H "X-Forwarded-For: 198.51.100.240, 127.0.0.1" "${HTTP_URL}/rl-smoke"
+curl -s -o /dev/null -H "Host: api.example.com" -H "X-Forwarded-For: 198.51.100.240, 127.0.0.1" "${HTTP_URL}/rl-smoke"
+rl_resp="$(curl -sS -i -H "Host: api.example.com" -H "X-Forwarded-For: 198.51.100.240, 127.0.0.1" "${HTTP_URL}/rl-smoke")"
+assert_contains_icase "${rl_resp}" "429 Too Many Requests" "gcra-429"
+assert_contains_icase "${rl_resp}" "retry-after:" "gcra-retry-after"
+
+ov_out="$("${HXWAFCTL_BIN}" overload --admin "${ADMIN_URL}" --cpu-pct 95)"
+assert_contains_icase "${ov_out}" '"overload_level":"L3Survival"' "overload-l3"
+l3_pass_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: api.example.com" -H "User-Agent: sqlmap/1.8" "${HTTP_URL}/admin/users")"
+[[ "${l3_pass_code}" == "200" ]]
+"${HXWAFCTL_BIN}" overload --admin "${ADMIN_URL}" --cpu-pct 50 >/dev/null
+
+echo "[13/14] Checking graceful /admin/drain readiness toggle via hxwafctl..."
 "${HXWAFCTL_BIN}" drain --admin "${ADMIN_URL}" --enable >/dev/null
 drain_ready_code="$(curl -s -o /dev/null -w '%{http_code}' "${ADMIN_URL}/readyz")"
 drain_live_code="$(curl -s -o /dev/null -w '%{http_code}' "${ADMIN_URL}/livez")"
 [[ "${drain_ready_code}" == "503" && "${drain_live_code}" == "200" ]]
 "${HXWAFCTL_BIN}" drain --admin "${ADMIN_URL}" --disable >/dev/null
 
-echo "[13/13] Checking live Fail-Open Kill Switch via hxwafctl..."
+echo "[14/14] Checking live Fail-Open Kill Switch via hxwafctl..."
 "${HXWAFCTL_BIN}" killswitch --admin "${ADMIN_URL}" --enable >/dev/null
 fo_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: cloaked.example.com" "${HTTP_URL}/secret")"
 [[ "${fo_code}" == "200" ]]
 "${HXWAFCTL_BIN}" killswitch --admin "${ADMIN_URL}" --disable >/dev/null
 
-echo "ALL 13 v0.2 SMOKE CHECKS PASSED!"
+echo "ALL 14 v0.3 SMOKE CHECKS PASSED!"

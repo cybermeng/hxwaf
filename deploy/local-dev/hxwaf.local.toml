@@ -21,6 +21,15 @@ enabled = true
 allowed_cdn_cidrs = ["10.10.0.0/16"]
 never_drop_infrastructure_cidrs = ["10.10.0.0/16"]
 
+[[rate_limits]]
+id = "local-rl-smoke"
+path_prefix = "/rl-smoke"
+dimension = "client_ip"
+requests_per_sec = 1
+burst = 2
+mode = "enforce"
+hot_key_sync = false
+
 [[trusted_hops]]
 vendor = "cdn-a"
 cidrs = ["127.0.0.0/8"]

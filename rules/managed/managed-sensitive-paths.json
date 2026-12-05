@@ -1,0 +1,25 @@
+{
+  "id": "managed-sensitive-paths-900102",
+  "version": 1,
+  "phase": "P2RequestHeaders",
+  "expr": "http.path matches \"(?i)/(\\\\.env|\\\\.git/(config|head)|wp-config\\\\.php|actuator/env|phpinfo\\\\.php)\"",
+  "action": "block",
+  "score": 8,
+  "paranoia": 1,
+  "mode": "shadow",
+  "owner": "secops-managed",
+  "canary_percent": 100,
+  "priority": 41,
+  "scope": {},
+  "tests": {
+    "positive": [
+      "{\"uri\":\"/.env\"}",
+      "{\"uri\":\"/.git/config\"}",
+      "{\"uri\":\"/actuator/env\"}"
+    ],
+    "negative": [
+      "{\"uri\":\"/api/v1/healthz\"}",
+      "{\"uri\":\"/assets/app.js\"}"
+    ]
+  }
+}

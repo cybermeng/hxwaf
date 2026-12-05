@@ -1,13 +1,18 @@
 #![forbid(unsafe_code)]
 
 //! Wire-level HTTP frame recorder/inspector preserving raw non-UTF-8/GBK bytes & header order,
-//! with format-preserving sanitization.
+//! with format-preserving sanitization and offline policy bundle replay regression.
 
 use std::fs;
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
+use hxwaf_bundle::{verify_and_compile_bundle, SignedBundleEnvelope, CURRENT_SCHEMA_VERSION};
+use hxwaf_core::CooperativeBudget;
+use hxwaf_dsl::{CompiledPolicySet, EvalContext, PolicyOutcome};
 use hxwaf_telemetry::FormatPreservingSanitizer;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -29,6 +34,17 @@ pub struct FrameMeta {
 pub struct WireFrame {
     pub meta: FrameMeta,
     pub raw_http: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaySummary {
+    pub policy_version: u64,
+    pub total_frames: usize,
+    pub allow_count: usize,
+    pub block_count: usize,
+    pub shadow_hits: usize,
+    pub pass_count: usize,
+    pub p99_us: u64,
 }
 
 #[derive(Debug, Error)]
@@ -121,6 +137,111 @@ pub fn decode_frame<R: Read>(reader: &mut R) -> Result<WireFrame, FrameError> {
     Ok(WireFrame { meta, raw_http })
 }
 
+pub fn decode_all_frames(bytes: &[u8]) -> Result<Vec<WireFrame>, FrameError> {
+    let mut cursor = io::Cursor::new(bytes);
+    let mut frames = Vec::new();
+    while (cursor.position() as usize) < bytes.len() {
+        frames.push(decode_frame(&mut cursor)?);
+    }
+    Ok(frames)
+}
+
+/// Evaluates recorded wire frames against a compiled policy set offline without mutating upstream state.
+pub fn replay_frames_against_policy(
+    frames: &[WireFrame],
+    policy: &CompiledPolicySet,
+    policy_version: u64,
+) -> ReplaySummary {
+    let mut allow_count = 0usize;
+    let mut block_count = 0usize;
+    let mut shadow_hits = 0usize;
+    let mut pass_count = 0usize;
+    let mut latencies_us = Vec::with_capacity(frames.len());
+
+    for (idx, frame) in frames.iter().enumerate() {
+        let raw_text = String::from_utf8_lossy(&frame.raw_http);
+        let head = raw_text.split("\r\n\r\n").next().unwrap_or(&raw_text);
+        let mut lines = head.split('\n').map(|l| l.trim_end_matches('\r'));
+        let req_line = lines.next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET");
+        let uri = parts.next().unwrap_or("/");
+        let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+
+        let mut hdr_owned = Vec::new();
+        let mut host = String::new();
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let k_tr = k.trim().to_string();
+                let v_tr = v.trim().to_string();
+                if k_tr.eq_ignore_ascii_case("host") {
+                    host = v_tr.clone();
+                }
+                hdr_owned.push((k_tr, v_tr));
+            }
+        }
+        let hdr_refs: Vec<(&str, &str)> = hdr_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+
+        let client_ip: IpAddr = frame
+            .meta
+            .client_ip
+            .parse()
+            .unwrap_or_else(|_| "127.0.0.1".parse().unwrap());
+        let req_id = format!("replay-{idx}");
+
+        let start = Instant::now();
+        let mut budget = CooperativeBudget::new(2000, Duration::from_millis(5), 16);
+        let eval = policy.evaluate(
+            &EvalContext {
+                request_id: &req_id,
+                client_ip,
+                peer_ip: client_ip,
+                host: &host,
+                method,
+                uri,
+                path,
+                query,
+                headers: &hdr_refs,
+            },
+            &mut budget,
+        );
+        latencies_us.push(start.elapsed().as_micros().min(u64::MAX as u128) as u64);
+
+        if !eval.shadow_hits.is_empty() {
+            shadow_hits += 1;
+        }
+        match eval.outcome {
+            PolicyOutcome::Allow { .. } => allow_count += 1,
+            PolicyOutcome::Block { .. } => block_count += 1,
+            PolicyOutcome::Pass => pass_count += 1,
+        }
+    }
+
+    latencies_us.sort_unstable();
+    let p99_us = if latencies_us.is_empty() {
+        0
+    } else {
+        let p99_idx = ((latencies_us.len() - 1) * 99) / 100;
+        latencies_us[p99_idx]
+    };
+
+    ReplaySummary {
+        policy_version,
+        total_frames: frames.len(),
+        allow_count,
+        block_count,
+        shadow_hits,
+        pass_count,
+        p99_us,
+    }
+}
+
 /// Applies format-preserving sanitization to sensitive HTTP headers inside raw wire bytes.
 pub fn sanitize_raw_http(raw: &[u8], salt: u64) -> Vec<u8> {
     let sanitizer = FormatPreservingSanitizer::new(salt);
@@ -172,7 +293,7 @@ pub fn sanitize_raw_http(raw: &[u8], salt: u64) -> Vec<u8> {
 #[command(
     name = "hxwaf-replay",
     version,
-    about = "Wire-level HTTP recorder & replay prototype"
+    about = "Wire-level HTTP recorder & offline policy replay regression runner"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -181,10 +302,19 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Inspect a recorded wire-frame capture file.
+    /// Inspect the first frame in a recorded wire-frame capture file.
     Inspect {
         #[arg(long)]
         input: PathBuf,
+    },
+    /// Replay all recorded wire frames against a signed policy bundle and emit regression stats.
+    Replay {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        pub_key: PathBuf,
     },
 }
 
@@ -202,6 +332,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 frame.raw_http.len()
             );
         }
+        Command::Replay {
+            input,
+            bundle,
+            pub_key,
+        } => {
+            let bytes = fs::read(input)?;
+            let frames = decode_all_frames(&bytes)?;
+            let bundle_raw = fs::read_to_string(bundle)?;
+            let env: SignedBundleEnvelope = serde_json::from_str(&bundle_raw)?;
+            let pub_hex = fs::read_to_string(pub_key)?;
+            let verified =
+                verify_and_compile_bundle(&env, 0, CURRENT_SCHEMA_VERSION, &pub_hex, true)?;
+            let summary =
+                replay_frames_against_policy(&frames, &verified.policy, verified.manifest.version);
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
     }
     Ok(())
 }
@@ -209,6 +355,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hxwaf_core::PipelinePhase;
+    use hxwaf_dsl::{RuleMode, RuleScope, RuleSpec, RuleTestCases};
 
     #[test]
     fn roundtrip_preserves_non_utf8_gbk_bytes_and_header_order() {
@@ -251,5 +399,75 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn offline_replay_summarizes_block_shadow_and_pass_counts() {
+        let rules = vec![
+            RuleSpec {
+                id: "block-sqli".to_string(),
+                version: 1,
+                phase: PipelinePhase::P2RequestHeaders,
+                expr: r#"any(http.request.args.values[*] matches "(?i)union\s+select")"#.to_string(),
+                action: "block".to_string(),
+                score: 10,
+                paranoia: 1,
+                mode: RuleMode::Enforce,
+                owner: "secops".to_string(),
+                tests: RuleTestCases {
+                    positive: vec!["id=1 union select 1".to_string()],
+                    negative: vec!["q=hello".to_string()],
+                },
+                canary_percent: 100,
+                priority: 10,
+                scope: RuleScope::default(),
+            },
+            RuleSpec {
+                id: "shadow-env".to_string(),
+                version: 1,
+                phase: PipelinePhase::P2RequestHeaders,
+                expr: r#"http.path == "/.env""#.to_string(),
+                action: "block".to_string(),
+                score: 5,
+                paranoia: 1,
+                mode: RuleMode::Shadow,
+                owner: "secops".to_string(),
+                tests: RuleTestCases {
+                    positive: vec![r#"{"uri":"/.env"}"#.to_string()],
+                    negative: vec![r#"{"uri":"/ok"}"#.to_string()],
+                },
+                canary_percent: 100,
+                priority: 20,
+                scope: RuleScope::default(),
+            },
+        ];
+        let policy = CompiledPolicySet::compile(&rules, true).unwrap();
+
+        let mk = |req: &[u8]| WireFrame {
+            meta: FrameMeta {
+                timestamp_ms: 1_764_912_000_000,
+                client_ip: "198.51.100.10".to_string(),
+                ja4: None,
+                backend_profile: "nginx-go".to_string(),
+            },
+            raw_http: req.to_vec(),
+        };
+        let frames = vec![
+            mk(b"GET /search?q=1+union%20select HTTP/1.1\r\nHost: api.example.com\r\n\r\n"),
+            mk(b"GET /.env HTTP/1.1\r\nHost: api.example.com\r\n\r\n"),
+            mk(b"GET /v1/healthz HTTP/1.1\r\nHost: api.example.com\r\n\r\n"),
+        ];
+
+        let mut encoded = Vec::new();
+        for f in &frames {
+            encode_frame(&mut encoded, f).unwrap();
+        }
+        let decoded = decode_all_frames(&encoded).unwrap();
+        let summary = replay_frames_against_policy(&decoded, &policy, 3);
+        assert_eq!(summary.policy_version, 3);
+        assert_eq!(summary.total_frames, 3);
+        assert_eq!(summary.block_count, 1);
+        assert_eq!(summary.shadow_hits, 1);
+        assert_eq!(summary.pass_count, 2);
     }
 }

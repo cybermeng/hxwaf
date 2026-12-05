@@ -2,12 +2,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use hxwaf_ratelimit::run_hotkey_sync_loop;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 
 use crate::state::SharedState;
 
-/// Periodically pulls signed policy bundles and high-frequency emergency lists without blocking worker threads.
+/// Periodically pulls signed policy bundles and high-frequency emergency lists, and optionally
+/// runs bidirectional UDP hot-key gossip without blocking Pingora worker threads.
 pub struct PolicySyncBackgroundService {
     pub state: Arc<SharedState>,
 }
@@ -15,6 +17,17 @@ pub struct PolicySyncBackgroundService {
 #[async_trait]
 impl BackgroundService for PolicySyncBackgroundService {
     async fn start(&self, mut shutdown: ShutdownWatch) {
+        let sync_cfg = self.state.hot_key_sync_config();
+        let sync_handle = if sync_cfg.enabled {
+            let rl = Arc::clone(&self.state.rate_limiter);
+            let sd = shutdown.clone();
+            Some(tokio::spawn(async move {
+                run_hotkey_sync_loop(rl, sync_cfg, sd).await;
+            }))
+        } else {
+            None
+        };
+
         let policy_interval =
             Duration::from_millis(self.state.config.policy.poll_interval_ms.max(200));
         let emergency_interval =
@@ -43,6 +56,10 @@ impl BackgroundService for PolicySyncBackgroundService {
                     }
                 }
             }
+        }
+
+        if let Some(h) = sync_handle {
+            h.abort();
         }
     }
 }

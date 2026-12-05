@@ -2,7 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use hxwaf_core::CooperativeBudget;
+use hxwaf_core::{CooperativeBudget, OverloadLevel};
 use ipnet::IpNet;
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
@@ -233,11 +233,41 @@ impl CompiledPolicySet {
         ctx: &EvalContext<'_>,
         budget: &mut CooperativeBudget,
     ) -> PolicyEvaluation {
+        self.evaluate_with_overload(ctx, budget, OverloadLevel::L0Normal)
+    }
+
+    /// Evaluates rules respecting `OverloadLevel`:
+    /// - `L1LightDegrade`: skips `Shadow` rules to shed observability overhead;
+    /// - `L2HeavyDegrade`: skips `Shadow`, `Log`, and `Score` rules, retaining only `Enforce` `Allow`/`Block`;
+    /// - `L3Survival`: returns immediately without evaluating regular DSL rules.
+    pub fn evaluate_with_overload(
+        &self,
+        ctx: &EvalContext<'_>,
+        budget: &mut CooperativeBudget,
+        overload: OverloadLevel,
+    ) -> PolicyEvaluation {
+        if overload == OverloadLevel::L3Survival {
+            return PolicyEvaluation {
+                outcome: PolicyOutcome::Pass,
+                matched_rules: Vec::new(),
+                shadow_hits: Vec::new(),
+                total_score: 0,
+            };
+        }
+
         let mut matched_rules = Vec::new();
         let mut shadow_hits = Vec::new();
         let mut total_score = 0u32;
 
         for rule in &self.rules {
+            if overload >= OverloadLevel::L1LightDegrade && rule.spec.mode == RuleMode::Shadow {
+                continue;
+            }
+            if overload >= OverloadLevel::L2HeavyDegrade
+                && matches!(rule.action, RuleAction::Log | RuleAction::Score)
+            {
+                continue;
+            }
             if budget.is_exhausted() {
                 break;
             }

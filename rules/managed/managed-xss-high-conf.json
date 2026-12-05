@@ -1,0 +1,24 @@
+{
+  "id": "managed-xss-highconf-900105",
+  "version": 1,
+  "phase": "P2RequestHeaders",
+  "expr": "any(http.request.args.values[*] matches \"(?i)(<\\\\s*script[^>]*>|javascript:|on(error|load|mouseover)\\\\s*=)\")",
+  "action": "block",
+  "score": 9,
+  "paranoia": 1,
+  "mode": "shadow",
+  "owner": "secops-managed",
+  "canary_percent": 100,
+  "priority": 44,
+  "scope": {},
+  "tests": {
+    "positive": [
+      "q=<script>alert(1)</script>",
+      "img=<img src=x onerror=alert(1)>"
+    ],
+    "negative": [
+      "title=JavaScript handbook",
+      "msg=hello world 2026"
+    ]
+  }
+}

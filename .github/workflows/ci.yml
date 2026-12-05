@@ -48,6 +48,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo run -p hxwaf-rule-test -- rules/examples
+      - run: cargo run -p hxwaf-rule-test -- rules/managed
       - run: cargo run -p hxwaf-proxy -- --detect-profile
       - run: cargo run -p hxwaf-proxy -- --check-config deploy/config/hxwaf.example.toml
       - name: Verify hxwafctl bundle keygen, sign, and verify

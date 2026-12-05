@@ -7,6 +7,7 @@ members = [
     "crates/hxwaf-normalize",
     "crates/hxwaf-match",
     "crates/hxwaf-engine",
+    "crates/hxwaf-ratelimit",
     "crates/hxwaf-telemetry",
     "crates/hxwaf-bundle",
     "crates/hxwaf-proxy",
@@ -17,11 +18,12 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.2.0-dev"
+version = "0.3.0-dev"
 edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+aho-corasick = "1.1"
 arc-swap = "1.9"
 async-trait = "0.1"
 base64 = "0.22"

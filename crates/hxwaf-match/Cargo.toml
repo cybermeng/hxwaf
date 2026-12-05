@@ -5,4 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aho-corasick.workspace = true
 hxwaf-core = { path = "../hxwaf-core" }
+regex.workspace = true
+thiserror.workspace = true

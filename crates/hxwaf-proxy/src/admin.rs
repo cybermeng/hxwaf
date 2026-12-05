@@ -388,12 +388,35 @@ async fn handle_admin_conn(mut stream: TcpStream, state: Arc<SharedState>) -> st
                 "runtime_profile": state.runtime_profile,
                 "fail_open": state.is_fail_open(),
                 "draining": health.draining,
+                "overload_level": health.overload_level,
                 "livez": health.is_live(),
                 "readyz": health.is_ready(),
                 "policy_version": active_pol.version,
                 "policy_rule_count": active_pol.rules.len(),
                 "emergency_list_version": em_list.version,
                 "emergency_entry_count": em_list.entry_count(),
+                "ratelimit_rules": state.rate_limiter.rule_count(),
+                "ratelimit_tracked_keys": state.rate_limiter.tracked_keys(),
+            });
+            AdminResponse::json(200, json.to_string())
+        }
+        ("POST", "/admin/overload") => {
+            let Some(cpu_pct) =
+                get_query_param(query, "cpu_pct").and_then(|v| v.parse::<u8>().ok())
+            else {
+                return write_admin_response(
+                    &mut stream,
+                    AdminResponse::json(400, r#"{"error":"missing or invalid cpu_pct (0..=100)"}"#),
+                )
+                .await;
+            };
+            let clamped = cpu_pct.min(100);
+            let level = state.update_overload_cpu(clamped);
+            let health = state.health_state();
+            let json = serde_json::json!({
+                "cpu_pct": clamped,
+                "overload_level": level,
+                "readyz": health.is_ready(),
             });
             AdminResponse::json(200, json.to_string())
         }

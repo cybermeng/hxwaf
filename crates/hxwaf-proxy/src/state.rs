@@ -1,24 +1,32 @@
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::time::timeout;
-
-const MAX_REMOTE_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
 use hxwaf_bundle::{
     load_bundle_with_lkg, persist_envelope_atomically, verify_and_compile_bundle,
     CompiledEmergencyList, EmergencyList, SignedBundleEnvelope, CURRENT_SCHEMA_VERSION,
 };
 use hxwaf_config::{
-    CidrMatcher, HealthState, OriginCloakingEvaluator, ProxyConfig, RouteConfig, TrustedHopTable,
+    CidrMatcher, HealthState, OriginCloakingEvaluator, ProxyConfig, RateLimitDimensionConfig,
+    RateLimitModeConfig, RouteConfig, TrustedHopTable,
 };
-use hxwaf_core::{detect_runtime_profile, CooperativeBudget, OverloadLevel, RuntimeProfile};
+use hxwaf_core::{
+    detect_runtime_profile, CooperativeBudget, OverloadController, OverloadLevel, RuntimeProfile,
+};
 use hxwaf_dsl::{CompiledPolicySet, EvalContext, PolicyOutcome};
+use hxwaf_ratelimit::{
+    HotKeySyncConfig, RateLimitDecision, RateLimitDimension, RateLimitMode, RateLimitRuleConfig,
+    RateLimiterEngine,
+};
 use hxwaf_telemetry::{AsyncAccessLogger, MetricsRegistry};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+const MAX_REMOTE_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct ActivePolicy {
@@ -62,11 +70,13 @@ pub struct SharedState {
     pub never_drop: CidrMatcher,
     pub active_policy: ArcSwap<ActivePolicy>,
     pub emergency_list: ArcSwap<CompiledEmergencyList>,
+    pub rate_limiter: Arc<RateLimiterEngine>,
     pub metrics: Arc<MetricsRegistry>,
     pub access_logger: AsyncAccessLogger,
     pub runtime_profile: RuntimeProfile,
     policy_write_lock: Mutex<()>,
     emergency_write_lock: Mutex<()>,
+    overload_controller: Mutex<OverloadController>,
     fail_open: AtomicBool,
     initialized: AtomicBool,
     lkg_loaded: AtomicBool,
@@ -89,6 +99,52 @@ impl SharedState {
             "origin_cloaking.never_drop",
         )
         .map_err(|e| e.to_string())?;
+
+        let rl_rules: Vec<RateLimitRuleConfig> = config
+            .rate_limits
+            .iter()
+            .map(|r| RateLimitRuleConfig {
+                id: r.id.clone(),
+                route_id: r.route_id.clone(),
+                path_prefix: r.path_prefix.clone(),
+                dimension: match &r.dimension {
+                    RateLimitDimensionConfig::ClientIp => RateLimitDimension::ClientIp,
+                    RateLimitDimensionConfig::RouteTotal => RateLimitDimension::RouteTotal,
+                    RateLimitDimensionConfig::ClientIpPath => RateLimitDimension::ClientIpPath,
+                    RateLimitDimensionConfig::Header(h) => RateLimitDimension::Header(h.clone()),
+                    RateLimitDimensionConfig::Cookie(c) => RateLimitDimension::Cookie(c.clone()),
+                },
+                requests_per_sec: r.requests_per_sec,
+                burst: r.burst,
+                mode: match r.mode {
+                    RateLimitModeConfig::Shadow => RateLimitMode::Shadow,
+                    RateLimitModeConfig::Enforce => RateLimitMode::Enforce,
+                },
+                hot_key_sync: r.hot_key_sync,
+                hot_block_ttl_ms: r.hot_block_ttl_ms,
+            })
+            .collect();
+        let sync_cfg = HotKeySyncConfig {
+            enabled: config.hot_key_sync.enabled,
+            bind_addr: config.hot_key_sync.bind_addr.clone(),
+            peers: config.hot_key_sync.peers.clone(),
+            shared_secret: config.hot_key_sync.shared_secret.clone(),
+            node_id: if config.hot_key_sync.node_id.is_empty() {
+                config.listen.clone()
+            } else {
+                config.hot_key_sync.node_id.clone()
+            },
+        };
+        let rate_limiter = Arc::new(
+            RateLimiterEngine::compile(
+                &rl_rules,
+                config.cluster_nodes,
+                config.rate_limit_max_keys,
+                never_drop.clone(),
+                sync_cfg,
+            )
+            .map_err(|e| e.to_string())?,
+        );
 
         let runtime_profile = detect_runtime_profile();
         let profile_label = match runtime_profile {
@@ -187,11 +243,13 @@ impl SharedState {
             never_drop,
             active_policy: ArcSwap::from_pointee(initial_policy),
             emergency_list: ArcSwap::from_pointee(initial_emergency),
+            rate_limiter,
             metrics,
             access_logger,
             runtime_profile,
             policy_write_lock: Mutex::new(()),
             emergency_write_lock: Mutex::new(()),
+            overload_controller: Mutex::new(OverloadController::new()),
             initialized: AtomicBool::new(true),
             lkg_loaded: AtomicBool::new(true),
             draining: AtomicBool::new(false),
@@ -200,7 +258,63 @@ impl SharedState {
         }))
     }
 
-    /// Evaluates emergency IP list followed by the lock-free `ArcSwap` admission policy set.
+    pub fn hot_key_sync_config(&self) -> HotKeySyncConfig {
+        HotKeySyncConfig {
+            enabled: self.config.hot_key_sync.enabled,
+            bind_addr: self.config.hot_key_sync.bind_addr.clone(),
+            peers: self.config.hot_key_sync.peers.clone(),
+            shared_secret: self.config.hot_key_sync.shared_secret.clone(),
+            node_id: if self.config.hot_key_sync.node_id.is_empty() {
+                self.config.listen.clone()
+            } else {
+                self.config.hot_key_sync.node_id.clone()
+            },
+        }
+    }
+
+    /// Evaluates bounded GCRA multi-dimensional rate limits & hot-key sync blocks.
+    pub fn check_rate_limit(
+        &self,
+        route_id: Option<&str>,
+        client_ip: IpAddr,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> RateLimitDecision {
+        if self.rate_limiter.rule_count() == 0 {
+            return RateLimitDecision::Allowed;
+        }
+        let start = Instant::now();
+        let decision = self
+            .rate_limiter
+            .check_now(route_id, client_ip, path, headers);
+        self.metrics.p2_ratelimit_latency.observe(start.elapsed());
+        self.metrics
+            .ratelimit_tracked_keys
+            .store(self.rate_limiter.tracked_keys() as u64, Ordering::Relaxed);
+
+        match &decision {
+            RateLimitDecision::Allowed => {}
+            RateLimitDecision::ShadowLimited { .. } => {
+                self.metrics
+                    .ratelimit_shadow
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            RateLimitDecision::Blocked { from_hot_sync, .. } => {
+                self.metrics
+                    .ratelimit_blocked
+                    .fetch_add(1, Ordering::Relaxed);
+                if *from_hot_sync {
+                    self.metrics
+                        .ratelimit_hotkey_blocks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        decision
+    }
+
+    /// Evaluates emergency IP list followed by the lock-free `ArcSwap` admission policy set
+    /// under `L0..L3` overload degradation policy.
     pub fn evaluate_admission(&self, ctx: &EvalContext<'_>) -> AdmissionDecision {
         let p2_policy_start = Instant::now();
         let now = now_millis();
@@ -255,8 +369,30 @@ impl SharedState {
             };
         }
 
+        let overload = self.current_overload_level();
+        if overload == OverloadLevel::L3Survival {
+            self.metrics
+                .overload_degraded_skips
+                .fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .p2_policy_latency
+                .observe(p2_policy_start.elapsed());
+            return AdmissionDecision::Pass {
+                policy_version,
+                matched_rules: Vec::new(),
+                shadow_hit: false,
+            };
+        }
+        if overload != OverloadLevel::L0Normal {
+            self.metrics
+                .overload_degraded_skips
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
         let mut budget = CooperativeBudget::new(2000, Duration::from_millis(2), 16);
-        let eval = policy.rules.evaluate(ctx, &mut budget);
+        let eval = policy
+            .rules
+            .evaluate_with_overload(ctx, &mut budget, overload);
         let matched_ids: Vec<String> = eval.matched_rules.iter().map(|r| r.id.clone()).collect();
         let shadow_hit = !eval.shadow_hits.is_empty();
         if shadow_hit {
@@ -292,8 +428,6 @@ impl SharedState {
     }
 
     /// Atomically verifies, self-checks, compiles, swaps (`ArcSwap`), and persists an incoming policy bundle.
-    /// Writers are serialized by `policy_write_lock` to prevent concurrent monotonic version rollbacks,
-    /// while hot-path readers remain 100% lock-free via `ArcSwap::load()`.
     pub fn reload_policy_from_envelope(
         &self,
         envelope: &SignedBundleEnvelope,
@@ -450,6 +584,15 @@ impl SharedState {
         self.draining.store(draining, Ordering::Relaxed);
     }
 
+    pub fn current_overload_level(&self) -> OverloadLevel {
+        match self.metrics.overload_level.load(Ordering::Relaxed) {
+            1 => OverloadLevel::L1LightDegrade,
+            2 => OverloadLevel::L2HeavyDegrade,
+            3 => OverloadLevel::L3Survival,
+            _ => OverloadLevel::L0Normal,
+        }
+    }
+
     pub fn set_overload_level(&self, level: OverloadLevel) {
         let num = match level {
             OverloadLevel::L0Normal => 0,
@@ -460,18 +603,23 @@ impl SharedState {
         self.metrics.overload_level.store(num, Ordering::Relaxed);
     }
 
+    /// Updates overload degradation state via the hysteresis controller (enter >70/80/90%, exit <60/70/80%).
+    pub fn update_overload_cpu(&self, cpu_pct: u8) -> OverloadLevel {
+        let mut ctrl = self
+            .overload_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let level = ctrl.update(cpu_pct);
+        self.set_overload_level(level);
+        level
+    }
+
     pub fn health_state(&self) -> HealthState {
-        let overload_level = match self.metrics.overload_level.load(Ordering::Relaxed) {
-            1 => OverloadLevel::L1LightDegrade,
-            2 => OverloadLevel::L2HeavyDegrade,
-            3 => OverloadLevel::L3Survival,
-            _ => OverloadLevel::L0Normal,
-        };
         HealthState {
             initialized: self.initialized.load(Ordering::Relaxed),
             lkg_loaded: self.lkg_loaded.load(Ordering::Relaxed),
             draining: self.draining.load(Ordering::Relaxed),
-            overload_level,
+            overload_level: self.current_overload_level(),
             upstream_healthy: true,
         }
     }

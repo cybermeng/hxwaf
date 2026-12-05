@@ -71,6 +71,13 @@ enum Command {
         #[arg(long, default_value = "http://127.0.0.1:9090")]
         admin: String,
     },
+    /// Drive L0..L3 overload hysteresis controller with simulated CPU utilization (0..=100).
+    Overload {
+        #[arg(long, default_value = "http://127.0.0.1:9090")]
+        admin: String,
+        #[arg(long)]
+        cpu_pct: u8,
+    },
     /// GitOps policy bundle keygen, compile+sign, and verify commands.
     Bundle {
         #[command(subcommand)]
@@ -283,6 +290,17 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("{body}");
             if status != 200 {
                 return Err(format!("policy reload rejected (HTTP {status})"));
+            }
+        }
+        Command::Overload { admin, cpu_pct } => {
+            let (status, body) = send_admin_http(
+                "POST",
+                &admin,
+                &format!("/admin/overload?cpu_pct={}", cpu_pct.min(100)),
+            )?;
+            println!("{body}");
+            if status != 200 {
+                return Err(format!("overload update failed (HTTP {status})"));
             }
         }
         Command::Bundle { sub } => match sub {

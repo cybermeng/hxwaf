@@ -17,6 +17,7 @@ hxwaf-config = { path = "../hxwaf-config" }
 hxwaf-core = { path = "../hxwaf-core" }
 hxwaf-dsl = { path = "../hxwaf-dsl" }
 hxwaf-normalize = { path = "../hxwaf-normalize" }
+hxwaf-ratelimit = { path = "../hxwaf-ratelimit" }
 hxwaf-telemetry = { path = "../hxwaf-telemetry" }
 
 [dev-dependencies]

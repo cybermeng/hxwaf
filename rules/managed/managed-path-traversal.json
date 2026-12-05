@@ -1,0 +1,24 @@
+{
+  "id": "managed-path-traversal-900103",
+  "version": 1,
+  "phase": "P2RequestHeaders",
+  "expr": "http.uri matches \"(?i)(\\\\.\\\\./|\\\\.\\\\.\\\\\\\\|%2e%2e%2f|%2e%2e/|/etc/passwd|win\\\\.ini)\"",
+  "action": "block",
+  "score": 9,
+  "paranoia": 1,
+  "mode": "shadow",
+  "owner": "secops-managed",
+  "canary_percent": 100,
+  "priority": 42,
+  "scope": {},
+  "tests": {
+    "positive": [
+      "{\"uri\":\"/download?file=../../etc/passwd\"}",
+      "{\"uri\":\"/assets/%2e%2e%2fsecret.txt\"}"
+    ],
+    "negative": [
+      "{\"uri\":\"/files/report-2026.pdf\"}",
+      "{\"uri\":\"/v1/users/profile\"}"
+    ]
+  }
+}

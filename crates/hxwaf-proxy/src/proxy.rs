@@ -8,6 +8,7 @@ use bytes::Bytes;
 use hxwaf_config::{sni_hostname, UpstreamConfig};
 use hxwaf_dsl::EvalContext;
 use hxwaf_normalize::{is_untrusted_internal_header, validate_header_limits, validate_headers};
+use hxwaf_ratelimit::RateLimitDecision;
 use hxwaf_telemetry::AccessLogRecord;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::*;
@@ -115,12 +116,13 @@ async fn resolve_upstream_addr(addr: &str) -> Result<SocketAddr> {
         })
 }
 
-async fn send_early_response(
+async fn send_early_response_with_headers(
     session: &mut Session,
     status: u16,
     request_id: &str,
     json_mode: bool,
     reason: &str,
+    extra_headers: &[(&str, &str)],
 ) -> Result<()> {
     let (content_type, body) = if json_mode {
         let payload = serde_json::json!({
@@ -142,9 +144,22 @@ async fn send_early_response(
     resp.insert_header("Content-Type", content_type)?;
     resp.insert_header("Content-Length", body.len().to_string())?;
     resp.insert_header("X-HXWAF-Request-ID", request_id)?;
+    for &(k, v) in extra_headers {
+        resp.insert_header(k.to_string(), v)?;
+    }
     session.write_response_header(Box::new(resp), false).await?;
     session.write_response_body(Some(body), true).await?;
     Ok(())
+}
+
+async fn send_early_response(
+    session: &mut Session,
+    status: u16,
+    request_id: &str,
+    json_mode: bool,
+    reason: &str,
+) -> Result<()> {
+    send_early_response_with_headers(session, status, request_id, json_mode, reason, &[]).await
 }
 
 #[async_trait]
@@ -301,6 +316,44 @@ impl ProxyHttp for HxwafProxy {
             .metrics
             .p2_headers_latency
             .observe(p2_start.elapsed());
+
+        match self.state.check_rate_limit(
+            ctx.route_id.as_deref(),
+            resolution.client_ip,
+            &ctx.path,
+            &header_refs,
+        ) {
+            RateLimitDecision::Allowed => {}
+            RateLimitDecision::ShadowLimited { rule_id, .. } => {
+                ctx.matched_rules.push(format!("ratelimit:{rule_id}"));
+                ctx.action = "shadow_ratelimit";
+                ctx.reason = format!("ratelimit_shadow:{rule_id}");
+            }
+            RateLimitDecision::Blocked {
+                rule_id,
+                retry_after_secs,
+                from_hot_sync,
+            } => {
+                ctx.matched_rules.push(format!("ratelimit:{rule_id}"));
+                ctx.action = "block";
+                ctx.reason = if from_hot_sync {
+                    format!("ratelimit_hotkey_blocked:{rule_id}")
+                } else {
+                    format!("ratelimit_blocked:{rule_id}")
+                };
+                let retry_str = retry_after_secs.to_string();
+                send_early_response_with_headers(
+                    session,
+                    429,
+                    &ctx.request_id,
+                    json_mode,
+                    &ctx.reason,
+                    &[("Retry-After", &retry_str)],
+                )
+                .await?;
+                return Ok(true);
+            }
+        }
 
         let raw_uri = req
             .uri

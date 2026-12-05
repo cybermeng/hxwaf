@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use hxwaf_bundle::{generate_ed25519_keypair, sign_bundle, PolicyPayload};
 use hxwaf_config::{
-    OriginCloakingConfig, PolicySyncConfig, ProxyConfig, RouteConfig, TrustedHopProfile,
-    UpstreamConfig,
+    HotKeySyncConfigSection, OriginCloakingConfig, PolicySyncConfig, ProxyConfig,
+    RateLimitDimensionConfig, RateLimitModeConfig, RateLimitRuleConfigEntry, RouteConfig,
+    TrustedHopProfile, UpstreamConfig,
 };
 use hxwaf_core::{BackendProfile, CompatProfile, OverloadLevel, PipelinePhase};
 use hxwaf_dsl::{RuleMode, RuleScope, RuleSpec, RuleTestCases};
@@ -218,6 +219,21 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
             poll_interval_ms: 5000,
             emergency_poll_interval_ms: 2000,
         },
+        cluster_nodes: 1,
+        rate_limit_max_keys: 1024,
+        rate_limits: vec![RateLimitRuleConfigEntry {
+            id: "rl-burst-path".to_string(),
+            route_id: None,
+            path_prefix: Some("/rl-test".to_string()),
+            dimension: RateLimitDimensionConfig::ClientIp,
+            requests_per_sec: 1,
+            burst: 2,
+            mode: RateLimitModeConfig::Enforce,
+            hot_key_sync: false,
+            hot_block_ttl_ms: 3000,
+        }],
+        hot_key_sync: HotKeySyncConfigSection::default(),
+        overload_auto_enabled: true,
         routes: vec![
             RouteConfig {
                 id: "open-strict".to_string(),
@@ -570,7 +586,59 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
     assert_eq!(status, 403);
     assert!(ban_body.contains("emergency_ip_blocked:incident-2026"));
 
-    // Give background access logger a moment to flush and verify v0.2 JSON fields.
+    // 12. v0.3 GCRA rate limit on /rl-test returns 429 + Retry-After after burst=2; Never-Drop IP is exempt.
+    for _ in 0..2 {
+        let (st, _, _) = send_http_request(
+            &proxy_addr,
+            "GET /rl-test HTTP/1.1\r\nHost: api.example.com\r\nX-Forwarded-For: 198.51.100.201, 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+    }
+    let (rl_status, rl_hdrs, rl_body) = send_http_request(
+        &proxy_addr,
+        "GET /rl-test HTTP/1.1\r\nHost: api.example.com\r\nX-Forwarded-For: 198.51.100.201, 127.0.0.1\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(rl_status, 429);
+    assert!(rl_hdrs.contains_key("retry-after"));
+    assert!(rl_body.contains("ratelimit_blocked:rl-burst-path"));
+
+    for _ in 0..4 {
+        let (st, _, _) = send_http_request(
+            &proxy_addr,
+            "GET /rl-test HTTP/1.1\r\nHost: api.example.com\r\nX-Forwarded-For: 10.99.5.5, 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+    }
+
+    // 13. v0.3 Overload L3Survival sheds regular DSL policy while preserving emergency block & /readyz = 200.
+    let (st, _, ov_body) = send_http_request(
+        &admin_addr,
+        "POST /admin/overload?cpu_pct=95 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert!(ov_body.contains("\"overload_level\":\"L3Survival\""));
+    assert!(ov_body.contains("\"readyz\":true"));
+
+    let (st, _, _) = send_http_request(
+        &proxy_addr,
+        "GET /v1/echo HTTP/1.1\r\nHost: api.example.com\r\nX-Debug-Bypass: true\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+
+    // Recover via hysteresis (<60%) back to L0Normal -> DSL enforcement resumes immediately.
+    let (st, _, rec_body) = send_http_request(
+        &admin_addr,
+        "POST /admin/overload?cpu_pct=50 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert!(rec_body.contains("\"overload_level\":\"L0Normal\""));
+    let (st, _, _) = send_http_request(
+        &proxy_addr,
+        "GET /v1/echo HTTP/1.1\r\nHost: api.example.com\r\nX-Debug-Bypass: true\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st, 403);
+
+    // Give background access logger a moment to flush and verify v0.2/v0.3 JSON fields.
     thread::sleep(Duration::from_millis(60));
     let log_content = std::fs::read_to_string(&log_file).unwrap_or_default();
     assert!(log_content.contains("origin_cloaking_denied"));

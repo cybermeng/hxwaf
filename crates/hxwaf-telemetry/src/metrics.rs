@@ -63,9 +63,15 @@ pub struct MetricsRegistry {
     pub policy_shadow_hits: AtomicU64,
     pub emergency_list_version: AtomicU64,
     pub emergency_blocks: AtomicU64,
+    pub ratelimit_blocked: AtomicU64,
+    pub ratelimit_shadow: AtomicU64,
+    pub ratelimit_hotkey_blocks: AtomicU64,
+    pub ratelimit_tracked_keys: AtomicU64,
+    pub overload_degraded_skips: AtomicU64,
     pub fail_open_active: AtomicBool,
     pub overload_level: AtomicU8,
     pub p2_headers_latency: LatencyHistogram,
+    pub p2_ratelimit_latency: LatencyHistogram,
     pub p2_policy_latency: LatencyHistogram,
     pub total_latency: LatencyHistogram,
 }
@@ -88,9 +94,15 @@ impl MetricsRegistry {
             policy_shadow_hits: AtomicU64::new(0),
             emergency_list_version: AtomicU64::new(0),
             emergency_blocks: AtomicU64::new(0),
+            ratelimit_blocked: AtomicU64::new(0),
+            ratelimit_shadow: AtomicU64::new(0),
+            ratelimit_hotkey_blocks: AtomicU64::new(0),
+            ratelimit_tracked_keys: AtomicU64::new(0),
+            overload_degraded_skips: AtomicU64::new(0),
             fail_open_active: AtomicBool::new(false),
             overload_level: AtomicU8::new(0),
             p2_headers_latency: LatencyHistogram::default(),
+            p2_ratelimit_latency: LatencyHistogram::default(),
             p2_policy_latency: LatencyHistogram::default(),
             total_latency: LatencyHistogram::default(),
         }
@@ -268,11 +280,62 @@ impl MetricsRegistry {
 
         let _ = writeln!(
             out,
+            "# HELP hxwaf_ratelimit_total GCRA rate-limit decisions"
+        );
+        let _ = writeln!(out, "# TYPE hxwaf_ratelimit_total counter");
+        let _ = writeln!(
+            out,
+            "hxwaf_ratelimit_total{{action=\"block\"}} {}",
+            self.ratelimit_blocked.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "hxwaf_ratelimit_total{{action=\"shadow\"}} {}",
+            self.ratelimit_shadow.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP hxwaf_ratelimit_hotkey_blocks_total Rate-limit blocks triggered by peer hot-key gossip"
+        );
+        let _ = writeln!(out, "# TYPE hxwaf_ratelimit_hotkey_blocks_total counter");
+        let _ = writeln!(
+            out,
+            "hxwaf_ratelimit_hotkey_blocks_total {}",
+            self.ratelimit_hotkey_blocks.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP hxwaf_ratelimit_tracked_keys Current tracked GCRA bucket count in bounded table"
+        );
+        let _ = writeln!(out, "# TYPE hxwaf_ratelimit_tracked_keys gauge");
+        let _ = writeln!(
+            out,
+            "hxwaf_ratelimit_tracked_keys {}",
+            self.ratelimit_tracked_keys.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP hxwaf_overload_degraded_skips_total Policy evaluations degraded/skipped under L1..L3 overload"
+        );
+        let _ = writeln!(out, "# TYPE hxwaf_overload_degraded_skips_total counter");
+        let _ = writeln!(
+            out,
+            "hxwaf_overload_degraded_skips_total {}",
+            self.overload_degraded_skips.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
             "# HELP hxwaf_phase_duration_seconds Latency histogram by pipeline phase"
         );
         let _ = writeln!(out, "# TYPE hxwaf_phase_duration_seconds histogram");
         self.p2_headers_latency
             .render(&mut out, "hxwaf_phase_duration_seconds", "p2_headers");
+        self.p2_ratelimit_latency
+            .render(&mut out, "hxwaf_phase_duration_seconds", "p2_ratelimit");
         self.p2_policy_latency
             .render(&mut out, "hxwaf_phase_duration_seconds", "p2_policy");
         self.total_latency

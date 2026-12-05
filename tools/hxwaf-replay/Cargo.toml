@@ -6,7 +6,10 @@ license.workspace = true
 
 [dependencies]
 clap.workspace = true
+hxwaf-bundle = { path = "../../crates/hxwaf-bundle" }
+hxwaf-core = { path = "../../crates/hxwaf-core" }
+hxwaf-dsl = { path = "../../crates/hxwaf-dsl" }
+hxwaf-telemetry = { path = "../../crates/hxwaf-telemetry" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-hxwaf-telemetry = { path = "../../crates/hxwaf-telemetry" }

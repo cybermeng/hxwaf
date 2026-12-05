@@ -86,6 +86,60 @@ impl Default for PolicySyncConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitDimensionConfig {
+    ClientIp,
+    RouteTotal,
+    ClientIpPath,
+    Header(String),
+    Cookie(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitModeConfig {
+    Shadow,
+    #[default]
+    Enforce,
+}
+
+fn default_hot_block_ttl_ms() -> u64 {
+    3000
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimitRuleConfigEntry {
+    pub id: String,
+    #[serde(default)]
+    pub route_id: Option<String>,
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    pub dimension: RateLimitDimensionConfig,
+    pub requests_per_sec: u32,
+    pub burst: u32,
+    #[serde(default)]
+    pub mode: RateLimitModeConfig,
+    #[serde(default)]
+    pub hot_key_sync: bool,
+    #[serde(default = "default_hot_block_ttl_ms")]
+    pub hot_block_ttl_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HotKeySyncConfigSection {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bind_addr: Option<String>,
+    #[serde(default)]
+    pub peers: Vec<String>,
+    #[serde(default)]
+    pub shared_secret: Option<String>,
+    #[serde(default)]
+    pub node_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyConfig {
     pub listen: String,
     pub admin_listen: String,
@@ -105,7 +159,25 @@ pub struct ProxyConfig {
     pub trusted_hops: Vec<TrustedHopProfile>,
     #[serde(default)]
     pub policy: PolicySyncConfig,
+    #[serde(default = "default_cluster_nodes")]
+    pub cluster_nodes: u32,
+    #[serde(default = "default_rate_limit_max_keys")]
+    pub rate_limit_max_keys: usize,
+    #[serde(default)]
+    pub rate_limits: Vec<RateLimitRuleConfigEntry>,
+    #[serde(default)]
+    pub hot_key_sync: HotKeySyncConfigSection,
+    #[serde(default = "default_true")]
+    pub overload_auto_enabled: bool,
     pub routes: Vec<RouteConfig>,
+}
+
+fn default_cluster_nodes() -> u32 {
+    1
+}
+
+fn default_rate_limit_max_keys() -> usize {
+    65536
 }
 
 fn default_true() -> bool {
@@ -320,6 +392,29 @@ impl ProxyConfig {
             return Err(ConfigLoadError::Validation(
                 "policy poll intervals must be > 0".to_string(),
             ));
+        }
+        if self.cluster_nodes == 0 {
+            return Err(ConfigLoadError::Validation(
+                "cluster_nodes must be >= 1".to_string(),
+            ));
+        }
+        if self.rate_limit_max_keys < 64 {
+            return Err(ConfigLoadError::Validation(
+                "rate_limit_max_keys must be >= 64".to_string(),
+            ));
+        }
+        for rl in &self.rate_limits {
+            if rl.id.trim().is_empty() {
+                return Err(ConfigLoadError::Validation(
+                    "rate_limits rule id must not be empty".to_string(),
+                ));
+            }
+            if rl.requests_per_sec == 0 || rl.burst == 0 {
+                return Err(ConfigLoadError::Validation(format!(
+                    "rate limit '{}' requests_per_sec and burst must be > 0",
+                    rl.id
+                )));
+            }
         }
 
         if self.routes.is_empty() {

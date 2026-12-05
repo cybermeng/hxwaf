@@ -1,0 +1,15 @@
+[package]
+name = "hxwaf-ratelimit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+boring.workspace = true
+hex.workspace = true
+hxwaf-config = { path = "../hxwaf-config" }
+hxwaf-core = { path = "../hxwaf-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

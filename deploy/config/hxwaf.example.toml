@@ -35,6 +35,27 @@ never_drop_infrastructure_cidrs = [
   "10.0.0.0/8",
 ]
 
+# v0.3 GCRA bounded multi-dimensional rate limits & cross-node hot-key gossip:
+cluster_nodes = 2
+rate_limit_max_keys = 65536
+overload_auto_enabled = true
+
+[[rate_limits]]
+id = "global-client-ip-cc"
+dimension = "client_ip"
+requests_per_sec = 50
+burst = 100
+mode = "shadow"
+hot_key_sync = true
+hot_block_ttl_ms = 3000
+
+# [hot_key_sync]
+# enabled = true
+# bind_addr = "0.0.0.0:19100"
+# peers = ["10.0.1.12:19100"]
+# shared_secret = "change-me-cluster-secret"
+# node_id = "edge-node-01"
+
 [[trusted_hops]]
 vendor = "cdn-primary"
 cidrs = ["10.10.0.0/16"]

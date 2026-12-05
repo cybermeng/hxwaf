@@ -15,7 +15,8 @@ pub use network::{
 };
 pub use proxy_config::{
     load_config_with_lkg, normalize_host, sni_hostname, ConfigLoadError, ConfigSource,
-    PolicySyncConfig, ProxyConfig, RouteConfig, TlsListenConfig, UpstreamConfig,
+    HotKeySyncConfigSection, PolicySyncConfig, ProxyConfig, RateLimitDimensionConfig,
+    RateLimitModeConfig, RateLimitRuleConfigEntry, RouteConfig, TlsListenConfig, UpstreamConfig,
 };
 
 /// Immutable, content-addressed, signed policy bundle manifest (platform-independent).
@@ -230,6 +231,11 @@ mod tests {
             origin_cloaking: OriginCloakingConfig::default(),
             trusted_hops: vec![],
             policy: PolicySyncConfig::default(),
+            cluster_nodes: 1,
+            rate_limit_max_keys: 4096,
+            rate_limits: vec![],
+            hot_key_sync: HotKeySyncConfigSection::default(),
+            overload_auto_enabled: true,
             routes: vec![
                 RouteConfig {
                     id: "root".to_string(),
