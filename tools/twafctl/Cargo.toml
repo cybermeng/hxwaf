@@ -1,0 +1,11 @@
+[package]
+name = "twafctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+twaf-bundle = { path = "../../crates/twaf-bundle" }
+twaf-dsl = { path = "../../crates/twaf-dsl" }

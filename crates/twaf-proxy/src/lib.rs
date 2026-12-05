@@ -5,12 +5,14 @@
 pub mod admin;
 pub mod proxy;
 pub mod state;
+pub mod sync;
 
 pub use admin::{serve_admin, AdminBackgroundService};
 use pingora::listeners::tls::TlsSettings;
 use pingora::tls::ssl::SslVersion;
 pub use proxy::TwafProxy;
 pub use state::SharedState;
+pub use sync::PolicySyncBackgroundService;
 use twaf_config::TlsListenConfig;
 
 /// Builds BoringSSL `TlsSettings` applying TLS protocol version bounds, ALPN HTTP/2,

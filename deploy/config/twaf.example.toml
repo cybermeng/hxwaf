@@ -15,6 +15,15 @@ global_fail_open = false
 # prefer_pq_kex = true
 # allow_tls_1_2 = false
 
+# Optional v0.2 signed policy bundle + emergency list configuration:
+# [policy]
+# bundle_path = "/var/lib/twaf/policy.bundle.json"
+# lkg_bundle_path = "/var/lib/twaf/policy.bundle.lkg.json"
+# public_key_hex = "<64-char hex Ed25519 public key>"
+# emergency_list_path = "/var/lib/twaf/emergency.json"
+# poll_interval_ms = 5000
+# emergency_poll_interval_ms = 2000
+
 [origin_cloaking]
 enabled = true
 allowed_cdn_cidrs = [

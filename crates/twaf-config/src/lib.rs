@@ -14,8 +14,8 @@ pub use network::{
     OriginCloakingEvaluator, TrustedHopTable,
 };
 pub use proxy_config::{
-    load_config_with_lkg, normalize_host, sni_hostname, ConfigLoadError, ConfigSource, ProxyConfig,
-    RouteConfig, TlsListenConfig, UpstreamConfig,
+    load_config_with_lkg, normalize_host, sni_hostname, ConfigLoadError, ConfigSource,
+    PolicySyncConfig, ProxyConfig, RouteConfig, TlsListenConfig, UpstreamConfig,
 };
 
 /// Immutable, content-addressed, signed policy bundle manifest (platform-independent).
@@ -229,6 +229,7 @@ mod tests {
             global_fail_open: false,
             origin_cloaking: OriginCloakingConfig::default(),
             trusted_hops: vec![],
+            policy: PolicySyncConfig::default(),
             routes: vec![
                 RouteConfig {
                     id: "root".to_string(),

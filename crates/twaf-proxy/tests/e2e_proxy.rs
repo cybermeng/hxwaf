@@ -7,10 +7,13 @@ use std::time::Duration;
 
 use pingora::prelude::*;
 use pingora::services::background::GenBackgroundService;
+use twaf_bundle::{generate_ed25519_keypair, sign_bundle, PolicyPayload};
 use twaf_config::{
-    OriginCloakingConfig, ProxyConfig, RouteConfig, TrustedHopProfile, UpstreamConfig,
+    OriginCloakingConfig, PolicySyncConfig, ProxyConfig, RouteConfig, TrustedHopProfile,
+    UpstreamConfig,
 };
-use twaf_core::{BackendProfile, CompatProfile, OverloadLevel};
+use twaf_core::{BackendProfile, CompatProfile, OverloadLevel, PipelinePhase};
+use twaf_dsl::{RuleMode, RuleScope, RuleSpec, RuleTestCases};
 use twaf_proxy::{AdminBackgroundService, SharedState, TwafProxy};
 
 fn pick_free_port() -> u16 {
@@ -112,8 +115,66 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
     let upstream_addr = format!("127.0.0.1:{}", pick_free_port());
     let proxy_addr = format!("127.0.0.1:{}", pick_free_port());
     let admin_addr = format!("127.0.0.1:{}", pick_free_port());
-    let log_file = std::env::temp_dir().join(format!("twaf-e2e-{}.log", std::process::id()));
-    let _ = std::fs::remove_file(&log_file);
+    let work_dir = std::env::temp_dir().join(format!("twaf-e2e-v02-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let log_file = work_dir.join("access.log");
+    let bundle_file = work_dir.join("policy.bundle.json");
+    let lkg_bundle_file = work_dir.join("policy.bundle.lkg.json");
+
+    let (priv_hex, pub_hex) = generate_ed25519_keypair().unwrap();
+    let v1_payload = PolicyPayload {
+        rules: vec![
+            RuleSpec {
+                id: "v02-admin-ua-block".to_string(),
+                version: 1,
+                phase: PipelinePhase::P2RequestHeaders,
+                expr: r#"http.headers["User-Agent"] contains "sqlmap""#.to_string(),
+                action: "block".to_string(),
+                score: 10,
+                paranoia: 1,
+                mode: RuleMode::Enforce,
+                owner: "secops".to_string(),
+                tests: RuleTestCases {
+                    positive: vec![
+                        r#"{"uri":"/admin/users","headers":{"User-Agent":"sqlmap/1.8"}}"#
+                            .to_string(),
+                    ],
+                    negative: vec![
+                        r#"{"uri":"/public/ok","headers":{"User-Agent":"Mozilla/5.0"}}"#
+                            .to_string(),
+                    ],
+                },
+                canary_percent: 100,
+                priority: 20,
+                scope: RuleScope {
+                    host: Some("api.example.com".to_string()),
+                    path_prefix: Some("/admin".to_string()),
+                    methods: vec!["GET".to_string(), "POST".to_string()],
+                },
+            },
+            RuleSpec {
+                id: "v02-shadow-env-probe".to_string(),
+                version: 1,
+                phase: PipelinePhase::P2RequestHeaders,
+                expr: r#"http.path == "/.env""#.to_string(),
+                action: "block".to_string(),
+                score: 5,
+                paranoia: 1,
+                mode: RuleMode::Shadow,
+                owner: "secops".to_string(),
+                tests: RuleTestCases {
+                    positive: vec![r#"{"uri":"/.env"}"#.to_string()],
+                    negative: vec![r#"{"uri":"/v1/echo"}"#.to_string()],
+                },
+                canary_percent: 100,
+                priority: 30,
+                scope: RuleScope::default(),
+            },
+        ],
+    };
+    let v1_env = sign_bundle(1, 1, "0.2.0", &v1_payload, &priv_hex).unwrap();
+    std::fs::write(&bundle_file, serde_json::to_vec_pretty(&v1_env).unwrap()).unwrap();
 
     spawn_mock_upstream(upstream_addr.clone());
 
@@ -129,7 +190,7 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
             enabled: true,
             // Intentionally leave 127.0.0.1 out to verify blocking on `cloaked.example.com`.
             allowed_cdn_cidrs: vec!["10.10.0.0/16".to_string()],
-            never_drop_infrastructure_cidrs: vec![],
+            never_drop_infrastructure_cidrs: vec!["10.99.0.0/16".to_string()],
         },
         trusted_hops: vec![
             TrustedHopProfile {
@@ -149,6 +210,14 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
                 cdn_strip_headers: vec![],
             },
         ],
+        policy: PolicySyncConfig {
+            bundle_path: Some(bundle_file.display().to_string()),
+            lkg_bundle_path: Some(lkg_bundle_file.display().to_string()),
+            public_key_hex: Some(pub_hex.clone()),
+            emergency_list_path: None,
+            poll_interval_ms: 5000,
+            emergency_poll_interval_ms: 2000,
+        },
         routes: vec![
             RouteConfig {
                 id: "open-strict".to_string(),
@@ -376,10 +445,131 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
     );
     assert_eq!(status, 200);
 
-    // Give background access logger a moment to flush and verify non-empty JSON lines.
-    thread::sleep(Duration::from_millis(50));
+    // Disable fail-open before testing v0.2 admission DSL, hot swap, poison rejection, emergency list, and Mode E.
+    let (status, _, _) = send_http_request(
+        &admin_addr,
+        "POST /admin/fail-open?enabled=false HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+
+    // 8. v0.2 Admission DSL: Host+Path+Method Enforce blocks sqlmap on /admin, allows /public, Shadow logs /.env.
+    let (status, _, body) = send_http_request(
+        &proxy_addr,
+        "GET /admin/users HTTP/1.1\r\nHost: api.example.com\r\nUser-Agent: sqlmap/1.8\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 403);
+    assert!(body.contains("policy_blocked:v02-admin-ua-block"));
+
+    // Outside scoped path_prefix `/admin` passes cleanly even with sqlmap UA.
+    let (status, _, _) = send_http_request(
+        &proxy_addr,
+        "GET /public/info HTTP/1.1\r\nHost: api.example.com\r\nUser-Agent: sqlmap/1.8\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+
+    // Shadow rule passes traffic with 200 while recording shadow hit.
+    let (status, _, _) = send_http_request(
+        &proxy_addr,
+        "GET /.env HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+
+    // 9. Mode E External Authz (`/authz`) evaluates same rules without forwarding upstream.
+    let (status, hdrs, body) = send_http_request(
+        &admin_addr,
+        "GET /authz HTTP/1.1\r\nHost: localhost\r\nX-Original-Host: api.example.com\r\nX-Original-Method: POST\r\nX-Original-URI: /admin/delete\r\nX-Real-IP: 198.51.100.5\r\nUser-Agent: sqlmap/1.8\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 403);
+    assert_eq!(
+        hdrs.get("x-twaf-decision").map(String::as_str),
+        Some("block")
+    );
+    assert!(body.contains("v02-admin-ua-block"));
+
+    let (status, hdrs, _) = send_http_request(
+        &admin_addr,
+        "GET /authz HTTP/1.1\r\nHost: localhost\r\nX-Original-Host: api.example.com\r\nX-Original-Method: GET\r\nX-Original-URI: /.env\r\nX-Real-IP: 198.51.100.5\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        hdrs.get("x-twaf-decision").map(String::as_str),
+        Some("shadow_block")
+    );
+
+    // 10. Hot-swap v2 signed bundle and reject poison v3 bundle (Chaos C-01).
+    let mut v2_payload = v1_payload.clone();
+    v2_payload.rules.push(RuleSpec {
+        id: "v02-block-debug-header".to_string(),
+        version: 2,
+        phase: PipelinePhase::P2RequestHeaders,
+        expr: r#"http.headers["X-Debug-Bypass"] == "true""#.to_string(),
+        action: "block".to_string(),
+        score: 10,
+        paranoia: 1,
+        mode: RuleMode::Enforce,
+        owner: "secops".to_string(),
+        tests: RuleTestCases {
+            positive: vec![r#"{"uri":"/","headers":{"X-Debug-Bypass":"true"}}"#.to_string()],
+            negative: vec![r#"{"uri":"/","headers":{}}"#.to_string()],
+        },
+        canary_percent: 100,
+        priority: 15,
+        scope: RuleScope::default(),
+    });
+    let v2_env = sign_bundle(2, 1, "0.2.0", &v2_payload, &priv_hex).unwrap();
+    std::fs::write(&bundle_file, serde_json::to_vec_pretty(&v2_env).unwrap()).unwrap();
+
+    let (status, _, reload_body) = send_http_request(
+        &admin_addr,
+        "POST /admin/policy/reload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+    assert!(reload_body.contains("\"policy_version\":2"));
+
+    let (status, _, _) = send_http_request(
+        &proxy_addr,
+        "GET /v1/echo HTTP/1.1\r\nHost: api.example.com\r\nX-Debug-Bypass: true\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 403);
+
+    // Write poison v3 bundle with corrupted signature -> rejected with 400 and v2 stays active!
+    let mut poison_v3 = sign_bundle(3, 1, "0.2.0", &v2_payload, &priv_hex).unwrap();
+    poison_v3.manifest.signature = "ff".repeat(64);
+    std::fs::write(&bundle_file, serde_json::to_vec_pretty(&poison_v3).unwrap()).unwrap();
+    let (status, _, poison_body) = send_http_request(
+        &admin_addr,
+        "POST /admin/policy/reload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 400);
+    assert!(poison_body.contains("\"active_policy_version\":2"));
+
+    // 11. Emergency IP ban + Never-Drop protection.
+    let (status, _, _) = send_http_request(
+        &admin_addr,
+        "POST /admin/emergency/ban?cidr=10.99.1.1&ttl=60&reason=test-never-drop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 400);
+
+    let (status, _, _) = send_http_request(
+        &admin_addr,
+        "POST /admin/emergency/ban?cidr=198.51.100.200&ttl=60&reason=incident-2026 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+
+    let (status, _, ban_body) = send_http_request(
+        &proxy_addr,
+        "GET /v1/echo HTTP/1.1\r\nHost: api.example.com\r\nX-Forwarded-For: 198.51.100.200, 127.0.0.1\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 403);
+    assert!(ban_body.contains("emergency_ip_blocked:incident-2026"));
+
+    // Give background access logger a moment to flush and verify v0.2 JSON fields.
+    thread::sleep(Duration::from_millis(60));
     let log_content = std::fs::read_to_string(&log_file).unwrap_or_default();
     assert!(log_content.contains("origin_cloaking_denied"));
     assert!(log_content.contains("global_fail_open"));
-    let _ = std::fs::remove_file(&log_file);
+    assert!(log_content.contains("\"shadow_block\""));
+    assert!(log_content.contains("v02-admin-ua-block"));
+    assert!(log_content.contains("\"policy_version\":2"));
+    let _ = std::fs::remove_dir_all(&work_dir);
 }

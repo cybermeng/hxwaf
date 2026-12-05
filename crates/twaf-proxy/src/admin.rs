@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,8 +8,9 @@ use pingora::services::background::BackgroundService;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
+use twaf_dsl::EvalContext;
 
-use crate::state::SharedState;
+use crate::state::{AdmissionDecision, SharedState};
 
 const ADMIN_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ADMIN_REQ_BYTES: usize = 4096;
@@ -83,11 +84,222 @@ async fn read_http_head(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "admin read timeout"))?
 }
 
-fn parse_enabled_flag(query: &str) -> Option<bool> {
+fn get_query_param(query: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
     query
         .split('&')
-        .find_map(|kv| kv.strip_prefix("enabled="))
-        .and_then(|v| v.parse::<bool>().ok())
+        .find_map(|kv| kv.strip_prefix(&prefix))
+        .map(percent_decode_query_val)
+}
+
+fn percent_decode_query_val(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_enabled_flag(query: &str) -> Option<bool> {
+    get_query_param(query, "enabled").and_then(|v| v.parse::<bool>().ok())
+}
+
+fn parse_headers_owned(raw_req: &str) -> Vec<(String, String)> {
+    let mut hdrs = Vec::new();
+    for line in raw_req.lines().skip(1) {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            hdrs.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    hdrs
+}
+
+fn find_header_ci<'a>(headers: &'a [(&'a str, &'a str)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| *v)
+}
+
+struct AdminResponse {
+    status: u16,
+    content_type: &'static str,
+    body: String,
+    extra_headers: Vec<(String, String)>,
+}
+
+impl AdminResponse {
+    fn plain(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            content_type: "text/plain",
+            body: body.into(),
+            extra_headers: Vec::new(),
+        }
+    }
+
+    fn json(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            body: body.into(),
+            extra_headers: Vec::new(),
+        }
+    }
+}
+
+fn handle_mode_e_authz(
+    state: &SharedState,
+    headers: &[(&str, &str)],
+    fallback_uri: &str,
+) -> AdminResponse {
+    let req_id = state.next_request_id();
+    if state.is_fail_open() {
+        let mut resp = AdminResponse::json(
+            200,
+            serde_json::json!({"decision":"pass","fail_open":true,"request_id":req_id}).to_string(),
+        );
+        resp.extra_headers
+            .push(("X-TWAF-Decision".into(), "fail_open".into()));
+        resp.extra_headers
+            .push(("X-TWAF-Request-ID".into(), req_id));
+        return resp;
+    }
+
+    let raw_ip = find_header_ci(headers, "x-real-ip")
+        .or_else(|| {
+            find_header_ci(headers, "x-forwarded-for")
+                .and_then(|v| v.split(',').next().map(str::trim))
+        })
+        .unwrap_or("127.0.0.1");
+    let client_ip = raw_ip
+        .parse::<IpAddr>()
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let host = find_header_ci(headers, "x-original-host")
+        .or_else(|| find_header_ci(headers, "host"))
+        .unwrap_or("");
+    let uri = find_header_ci(headers, "x-original-uri").unwrap_or(fallback_uri);
+    let method = find_header_ci(headers, "x-original-method").unwrap_or("GET");
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+
+    let eval_ctx = EvalContext {
+        request_id: &req_id,
+        client_ip,
+        peer_ip: client_ip,
+        host,
+        method,
+        uri,
+        path,
+        query,
+        headers,
+    };
+
+    match state.evaluate_admission(&eval_ctx) {
+        AdmissionDecision::Allow {
+            policy_version,
+            rule_id,
+        } => {
+            let mut resp = AdminResponse::json(
+                200,
+                serde_json::json!({
+                    "decision": "allow",
+                    "rule_id": rule_id,
+                    "policy_version": policy_version,
+                    "request_id": req_id,
+                })
+                .to_string(),
+            );
+            resp.extra_headers
+                .push(("X-TWAF-Decision".into(), "allow".into()));
+            resp.extra_headers
+                .push(("X-TWAF-Matched-Rules".into(), rule_id));
+            resp.extra_headers
+                .push(("X-TWAF-Policy-Version".into(), policy_version.to_string()));
+            resp.extra_headers
+                .push(("X-TWAF-Request-ID".into(), req_id));
+            resp
+        }
+        AdmissionDecision::Block {
+            policy_version,
+            reason,
+            matched_rules,
+            ..
+        } => {
+            let mut resp = AdminResponse::json(
+                403,
+                serde_json::json!({
+                    "decision": "block",
+                    "reason": reason,
+                    "matched_rules": matched_rules,
+                    "policy_version": policy_version,
+                    "request_id": req_id,
+                })
+                .to_string(),
+            );
+            resp.extra_headers
+                .push(("X-TWAF-Decision".into(), "block".into()));
+            resp.extra_headers
+                .push(("X-TWAF-Matched-Rules".into(), matched_rules.join(",")));
+            resp.extra_headers
+                .push(("X-TWAF-Policy-Version".into(), policy_version.to_string()));
+            resp.extra_headers
+                .push(("X-TWAF-Request-ID".into(), req_id));
+            resp
+        }
+        AdmissionDecision::Pass {
+            policy_version,
+            matched_rules,
+            shadow_hit,
+        } => {
+            let decision_str = if shadow_hit { "shadow_block" } else { "pass" };
+            let mut resp = AdminResponse::json(
+                200,
+                serde_json::json!({
+                    "decision": decision_str,
+                    "matched_rules": matched_rules,
+                    "policy_version": policy_version,
+                    "request_id": req_id,
+                })
+                .to_string(),
+            );
+            resp.extra_headers
+                .push(("X-TWAF-Decision".into(), decision_str.into()));
+            resp.extra_headers
+                .push(("X-TWAF-Matched-Rules".into(), matched_rules.join(",")));
+            resp.extra_headers
+                .push(("X-TWAF-Policy-Version".into(), policy_version.to_string()));
+            resp.extra_headers
+                .push(("X-TWAF-Request-ID".into(), req_id));
+            resp
+        }
+    }
 }
 
 async fn handle_admin_conn(mut stream: TcpStream, state: Arc<SharedState>) -> std::io::Result<()> {
@@ -102,30 +314,33 @@ async fn handle_admin_conn(mut stream: TcpStream, state: Arc<SharedState>) -> st
     let target = parts.next().unwrap_or("");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
-    let (status, content_type, body) = match (method, path) {
+    let response = match (method, path) {
         ("GET", "/livez") => {
             let health = state.health_state();
             if health.is_live() {
-                (200, "text/plain", "ok\n".to_string())
+                AdminResponse::plain(200, "ok\n")
             } else {
-                (503, "text/plain", "not live\n".to_string())
+                AdminResponse::plain(503, "not live\n")
             }
         }
         ("GET", "/readyz") => {
             let health = state.health_state();
             if health.is_ready() {
-                (200, "text/plain", "ready\n".to_string())
+                AdminResponse::plain(200, "ready\n")
             } else {
-                (503, "text/plain", "not ready\n".to_string())
+                AdminResponse::plain(503, "not ready\n")
             }
         }
-        ("GET", "/metrics") => (
-            200,
-            "text/plain; version=0.0.4",
-            state.metrics.render_prometheus(),
-        ),
+        ("GET", "/metrics") => AdminResponse {
+            status: 200,
+            content_type: "text/plain; version=0.0.4",
+            body: state.metrics.render_prometheus(),
+            extra_headers: Vec::new(),
+        },
         ("GET", "/admin/status") => {
             let health = state.health_state();
+            let active_pol = state.active_policy.load();
+            let em_list = state.emergency_list.load();
             let json = serde_json::json!({
                 "service": "twaf-proxy",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -134,8 +349,12 @@ async fn handle_admin_conn(mut stream: TcpStream, state: Arc<SharedState>) -> st
                 "draining": health.draining,
                 "livez": health.is_live(),
                 "readyz": health.is_ready(),
+                "policy_version": active_pol.version,
+                "policy_rule_count": active_pol.rules.len(),
+                "emergency_list_version": em_list.version,
+                "emergency_entry_count": em_list.entry_count(),
             });
-            (200, "application/json", json.to_string())
+            AdminResponse::json(200, json.to_string())
         }
         ("POST", "/admin/fail-open") => match parse_enabled_flag(query) {
             Some(flag) => {
@@ -143,12 +362,11 @@ async fn handle_admin_conn(mut stream: TcpStream, state: Arc<SharedState>) -> st
                 let json = serde_json::json!({
                     "fail_open": state.is_fail_open(),
                 });
-                (200, "application/json", json.to_string())
+                AdminResponse::json(200, json.to_string())
             }
-            None => (
+            None => AdminResponse::json(
                 400,
-                "application/json",
-                r#"{"error":"missing or invalid enabled=true|false query param"}"#.to_string(),
+                r#"{"error":"missing or invalid enabled=true|false query param"}"#,
             ),
         },
         ("POST", "/admin/drain") => match parse_enabled_flag(query) {
@@ -159,29 +377,101 @@ async fn handle_admin_conn(mut stream: TcpStream, state: Arc<SharedState>) -> st
                     "draining": health.draining,
                     "readyz": health.is_ready(),
                 });
-                (200, "application/json", json.to_string())
+                AdminResponse::json(200, json.to_string())
             }
-            None => (
+            None => AdminResponse::json(
                 400,
-                "application/json",
-                r#"{"error":"missing or invalid enabled=true|false query param"}"#.to_string(),
+                r#"{"error":"missing or invalid enabled=true|false query param"}"#,
             ),
         },
-        _ => (404, "text/plain", "not found\n".to_string()),
+        ("POST", "/admin/policy/reload") => match state.reload_policy_from_source().await {
+            Ok(changed) => {
+                let active_pol = state.active_policy.load();
+                let json = serde_json::json!({
+                    "updated": changed,
+                    "policy_version": active_pol.version,
+                    "policy_rule_count": active_pol.rules.len(),
+                });
+                AdminResponse::json(200, json.to_string())
+            }
+            Err(err) => {
+                let active_pol = state.active_policy.load();
+                let json = serde_json::json!({
+                    "error": err,
+                    "active_policy_version": active_pol.version,
+                });
+                AdminResponse::json(400, json.to_string())
+            }
+        },
+        ("POST", "/admin/emergency/ban") => {
+            let Some(cidr) = get_query_param(query, "cidr").filter(|s| !s.trim().is_empty()) else {
+                return write_admin_response(
+                    &mut stream,
+                    AdminResponse::json(400, r#"{"error":"missing cidr query param"}"#),
+                )
+                .await;
+            };
+            let ttl_secs = get_query_param(query, "ttl")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(300);
+            let reason =
+                get_query_param(query, "reason").unwrap_or_else(|| "operator-ban".to_string());
+            match state.apply_emergency_ban(&cidr, ttl_secs, reason) {
+                Ok(ver) => {
+                    let json = serde_json::json!({
+                        "emergency_list_version": ver,
+                        "cidr": cidr,
+                        "ttl_secs": ttl_secs,
+                    });
+                    AdminResponse::json(200, json.to_string())
+                }
+                Err(err) => {
+                    AdminResponse::json(400, serde_json::json!({ "error": err }).to_string())
+                }
+            }
+        }
+        ("POST", "/admin/emergency/clear") => {
+            state.clear_emergency_bans();
+            AdminResponse::json(200, r#"{"cleared":true}"#)
+        }
+        ("GET", "/authz") | ("POST", "/authz") => {
+            let hdr_owned = parse_headers_owned(&req);
+            let hdr_refs: Vec<(&str, &str)> = hdr_owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            handle_mode_e_authz(&state, &hdr_refs, "/")
+        }
+        _ => AdminResponse::plain(404, "not found\n"),
     };
 
-    let reason = match status {
+    write_admin_response(&mut stream, response).await
+}
+
+async fn write_admin_response(
+    stream: &mut TcpStream,
+    response: AdminResponse,
+) -> std::io::Result<()> {
+    let reason = match response.status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         503 => "Service Unavailable",
         _ => "Error",
     };
-    let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+    let mut head = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        response.status,
+        response.content_type,
+        response.body.len()
     );
-    stream.write_all(resp.as_bytes()).await?;
+    for (k, v) in response.extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    head.push_str(&response.body);
+    stream.write_all(head.as_bytes()).await?;
     stream.shutdown().await?;
     Ok(())
 }

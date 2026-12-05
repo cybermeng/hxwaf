@@ -11,7 +11,9 @@ use pingora::prelude::*;
 use pingora::services::background::GenBackgroundService;
 use twaf_config::{load_config_with_lkg, ConfigSource, HealthState};
 use twaf_core::{detect_runtime_profile, OverloadLevel};
-use twaf_proxy::{build_tls_settings, AdminBackgroundService, SharedState, TwafProxy};
+use twaf_proxy::{
+    build_tls_settings, AdminBackgroundService, PolicySyncBackgroundService, SharedState, TwafProxy,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -162,11 +164,17 @@ fn main() -> ExitCode {
         "twaf-admin".to_string(),
         Arc::new(AdminBackgroundService {
             listen_addr: admin_addr,
-            state,
+            state: Arc::clone(&state),
         }),
+    );
+
+    let sync_service = GenBackgroundService::new(
+        "twaf-policy-sync".to_string(),
+        Arc::new(PolicySyncBackgroundService { state }),
     );
 
     server.add_service(proxy_service);
     server.add_service(admin_service);
+    server.add_service(sync_service);
     server.run_forever();
 }

@@ -7,6 +7,4 @@ license.workspace = true
 [dependencies]
 clap.workspace = true
 serde_json.workspace = true
-twaf-core = { path = "../../crates/twaf-core" }
 twaf-dsl = { path = "../../crates/twaf-dsl" }
-twaf-match = { path = "../../crates/twaf-match" }

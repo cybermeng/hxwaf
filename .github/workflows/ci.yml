@@ -50,6 +50,12 @@ jobs:
       - run: cargo run -p twaf-rule-test -- rules/examples
       - run: cargo run -p twaf-proxy -- --detect-profile
       - run: cargo run -p twaf-proxy -- --check-config deploy/config/twaf.example.toml
+      - name: Verify twafctl bundle keygen, sign, and verify
+        run: |
+          mkdir -p /tmp/twaf-ci-bundle
+          cargo run -p twafctl -- bundle keygen --out-priv /tmp/twaf-ci-bundle/priv.hex --out-pub /tmp/twaf-ci-bundle/pub.hex
+          cargo run -p twafctl -- bundle sign --rules-dir rules/examples --version 1 --priv-key /tmp/twaf-ci-bundle/priv.hex --out /tmp/twaf-ci-bundle/bundle.json
+          cargo run -p twafctl -- bundle verify --bundle /tmp/twaf-ci-bundle/bundle.json --pub-key /tmp/twaf-ci-bundle/pub.hex
 
   go-check:
     runs-on: ubuntu-latest

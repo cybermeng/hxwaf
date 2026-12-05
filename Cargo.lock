@@ -2136,8 +2136,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "twaf-bundle"
+version = "0.2.0-dev"
+dependencies = [
+ "base64",
+ "boring",
+ "hex",
+ "ipnet",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "twaf-config",
+ "twaf-core",
+ "twaf-dsl",
+]
+
+[[package]]
 name = "twaf-config"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "ipnet",
  "serde",
@@ -2149,7 +2165,7 @@ dependencies = [
 
 [[package]]
 name = "twaf-core"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "proptest",
  "serde",
@@ -2157,30 +2173,33 @@ dependencies = [
 
 [[package]]
 name = "twaf-dsl"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
+ "ipnet",
+ "regex",
  "serde",
+ "serde_json",
  "thiserror",
  "twaf-core",
 ]
 
 [[package]]
 name = "twaf-engine"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "twaf-core",
 ]
 
 [[package]]
 name = "twaf-match"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "twaf-core",
 ]
 
 [[package]]
 name = "twaf-normalize"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "thiserror",
  "twaf-core",
@@ -2188,23 +2207,26 @@ dependencies = [
 
 [[package]]
 name = "twaf-proxy"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "bytes",
  "clap",
  "pingora",
  "serde_json",
  "tokio",
+ "twaf-bundle",
  "twaf-config",
  "twaf-core",
+ "twaf-dsl",
  "twaf-normalize",
  "twaf-telemetry",
 ]
 
 [[package]]
 name = "twaf-replay"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "clap",
  "serde",
@@ -2215,21 +2237,29 @@ dependencies = [
 
 [[package]]
 name = "twaf-rule-test"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "clap",
  "serde_json",
- "twaf-core",
  "twaf-dsl",
- "twaf-match",
 ]
 
 [[package]]
 name = "twaf-telemetry"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "twafctl"
+version = "0.2.0-dev"
+dependencies = [
+ "clap",
+ "serde_json",
+ "twaf-bundle",
+ "twaf-dsl",
 ]
 
 [[package]]

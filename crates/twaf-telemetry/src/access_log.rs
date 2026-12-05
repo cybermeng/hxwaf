@@ -26,6 +26,10 @@ pub struct AccessLogRecord {
     pub upstream: Option<String>,
     pub duration_us: u64,
     pub fail_open: bool,
+    #[serde(default)]
+    pub policy_version: u64,
+    #[serde(default)]
+    pub matched_rules: Vec<String>,
 }
 
 /// Bounded channel-backed access logger that never blocks the Pingora hot path.

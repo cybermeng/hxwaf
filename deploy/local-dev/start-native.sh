@@ -14,6 +14,8 @@ export CMAKE_POLICY_VERSION_MINIMUM="${CMAKE_POLICY_VERSION_MINIMUM:-3.5}"
 
 MOCK_PID=""
 PROXY_PID=""
+RUNTIME_CFG="${SCRIPT_DIR}/twaf.local.runtime.toml"
+POLICY_DIR="${SCRIPT_DIR}/policy"
 
 cleanup() {
   if [[ -n "${PROXY_PID}" ]] && kill -0 "${PROXY_PID}" 2>/dev/null; then
@@ -26,27 +28,51 @@ cleanup() {
     kill "${MOCK_PID}" 2>/dev/null || true
     wait "${MOCK_PID}" 2>/dev/null || true
   fi
+  rm -f "${RUNTIME_CFG}"
 }
 trap cleanup EXIT INT TERM
 
-echo "=== [1/4] Generating local dev TLS certificates ==="
+echo "=== [1/5] Generating local dev TLS certificates ==="
 "${SCRIPT_DIR}/gen-certs.sh"
 
-echo "=== [2/4] Building twaf-proxy ==="
-cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --offline -p twaf-proxy
+echo "=== [2/5] Building twaf-proxy & twafctl ==="
+cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --offline -p twaf-proxy -p twafctl
 
-echo "=== [3/4] Starting mock-upstream (127.0.0.1:18080) ==="
+echo "=== [3/5] Generating Ed25519 keypair & signing v0.2 policy bundle ==="
+mkdir -p "${POLICY_DIR}"
+"${REPO_ROOT}/target/debug/twafctl" bundle keygen \
+  --out-priv "${POLICY_DIR}/signing.priv.hex" \
+  --out-pub "${POLICY_DIR}/signing.pub.hex" >/dev/null
+PUB_KEY_HEX="$(tr -d '[:space:]' < "${POLICY_DIR}/signing.pub.hex")"
+"${REPO_ROOT}/target/debug/twafctl" bundle sign \
+  --rules-dir "${REPO_ROOT}/rules/examples" \
+  --version 1 \
+  --priv-key "${POLICY_DIR}/signing.priv.hex" \
+  --out "${POLICY_DIR}/policy.bundle.json"
+
+cp "${SCRIPT_DIR}/twaf.local.toml" "${RUNTIME_CFG}"
+cat >>"${RUNTIME_CFG}" <<EOF
+
+[policy]
+bundle_path = "${POLICY_DIR}/policy.bundle.json"
+lkg_bundle_path = "${POLICY_DIR}/policy.bundle.lkg.json"
+public_key_hex = "${PUB_KEY_HEX}"
+poll_interval_ms = 2000
+emergency_poll_interval_ms = 1000
+EOF
+
+echo "=== [4/5] Starting mock-upstream (127.0.0.1:18080) ==="
 (
   cd "${SCRIPT_DIR}/mock-upstream"
   exec go run . --listen 127.0.0.1:18080
 ) >"${SCRIPT_DIR}/mock-upstream.log" 2>&1 &
 MOCK_PID=$!
 
-echo "=== [4/4] Starting twaf-proxy (HTTP :18088, HTTPS/H2 :18443, Admin :19090) ==="
+echo "=== [5/5] Starting twaf-proxy (HTTP :18088, HTTPS/H2 :18443, Admin :19090) ==="
 (
   cd "${REPO_ROOT}"
   exec "${REPO_ROOT}/target/debug/twaf-proxy" \
-    --config "${SCRIPT_DIR}/twaf.local.toml" \
+    --config "${RUNTIME_CFG}" \
     --lkg-path "${SCRIPT_DIR}/twaf.lkg.json"
 ) >"${SCRIPT_DIR}/twaf-proxy.log" 2>&1 &
 PROXY_PID=$!
@@ -69,16 +95,18 @@ if [[ "${ready}" != "true" ]]; then
 fi
 
 if [[ "${SMOKE_MODE}" == "true" ]]; then
-  "${SCRIPT_DIR}/smoke-test.sh"
+  TWAFCTL_BIN="${REPO_ROOT}/target/debug/twafctl" POLICY_DIR="${POLICY_DIR}" "${SCRIPT_DIR}/smoke-test.sh"
   exit 0
 fi
 
 echo ""
-echo "TWAF local environment is READY!"
+echo "TWAF local v0.2 environment is READY!"
 echo "  HTTP  Proxy : http://127.0.0.1:18088"
 echo "  HTTPS/H2    : https://127.0.0.1:18443"
 echo "  Admin/Ready : http://127.0.0.1:19090/readyz"
+echo "  Mode E Authz: http://127.0.0.1:19090/authz"
 echo "  Metrics     : http://127.0.0.1:19090/metrics"
+echo "  twafctl     : ${REPO_ROOT}/target/debug/twafctl status --admin http://127.0.0.1:19090"
 echo "  Access Log  : ${SCRIPT_DIR}/twaf-access.log"
 echo ""
 echo "Run './deploy/local-dev/smoke-test.sh' in another terminal, or press Ctrl+C to stop."

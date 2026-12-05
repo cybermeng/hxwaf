@@ -1,0 +1,28 @@
+{
+  "id": "v02-admission-admin-scanner",
+  "version": 1,
+  "phase": "P2RequestHeaders",
+  "expr": "http.user_agent contains \"sqlmap\" || http.headers[\"X-Scanner\"] == \"evil\"",
+  "action": "block",
+  "score": 10,
+  "paranoia": 1,
+  "mode": "enforce",
+  "owner": "secops-web",
+  "canary_percent": 100,
+  "priority": 20,
+  "scope": {
+    "host": "api.example.com",
+    "path_prefix": "/admin",
+    "methods": ["GET", "POST", "DELETE"]
+  },
+  "tests": {
+    "positive": [
+      "{\"host\":\"api.example.com\",\"method\":\"POST\",\"uri\":\"/admin/users\",\"headers\":{\"User-Agent\":\"sqlmap/1.8\"}}",
+      "{\"host\":\"api.example.com\",\"method\":\"GET\",\"uri\":\"/admin\",\"headers\":{\"X-Scanner\":\"evil\"}}"
+    ],
+    "negative": [
+      "{\"host\":\"api.example.com\",\"method\":\"GET\",\"uri\":\"/public/items\",\"headers\":{\"User-Agent\":\"Mozilla/5.0\"}}",
+      "{\"host\":\"api.example.com\",\"method\":\"GET\",\"uri\":\"/admin\",\"headers\":{\"User-Agent\":\"curl/8.5\"}}"
+    ]
+  }
+}

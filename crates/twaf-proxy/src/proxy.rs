@@ -9,10 +9,11 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::*;
 use pingora::proxy::{ProxyHttp, Session};
 use twaf_config::{sni_hostname, UpstreamConfig};
+use twaf_dsl::EvalContext;
 use twaf_normalize::{is_untrusted_internal_header, validate_header_limits, validate_headers};
 use twaf_telemetry::AccessLogRecord;
 
-use crate::state::{now_millis, SharedState};
+use crate::state::{now_millis, AdmissionDecision, SharedState};
 
 pub struct TwafProxy {
     pub state: Arc<SharedState>,
@@ -35,6 +36,8 @@ pub struct RequestCtx {
     pub reason: String,
     pub fail_open_used: bool,
     pub is_sse: bool,
+    pub policy_version: u64,
+    pub matched_rules: Vec<String>,
 }
 
 impl TwafProxy {
@@ -166,6 +169,8 @@ impl ProxyHttp for TwafProxy {
             reason: "ok".to_string(),
             fail_open_used: false,
             is_sse: false,
+            policy_version: 0,
+            matched_rules: Vec::new(),
         }
     }
 
@@ -296,7 +301,61 @@ impl ProxyHttp for TwafProxy {
             .metrics
             .p2_headers_latency
             .observe(p2_start.elapsed());
-        Ok(false)
+
+        let raw_uri = req
+            .uri
+            .path_and_query()
+            .map_or(ctx.path.as_str(), |pq| pq.as_str());
+        let query_str = req.uri.query().unwrap_or("");
+        let eval_ctx = EvalContext {
+            request_id: &ctx.request_id,
+            client_ip: resolution.client_ip,
+            peer_ip: resolution.peer_ip,
+            host: &ctx.host,
+            method: &ctx.method,
+            uri: raw_uri,
+            path: &ctx.path,
+            query: query_str,
+            headers: &header_refs,
+        };
+
+        match self.state.evaluate_admission(&eval_ctx) {
+            AdmissionDecision::Allow {
+                policy_version,
+                rule_id,
+            } => {
+                ctx.policy_version = policy_version;
+                ctx.matched_rules.push(rule_id.clone());
+                ctx.reason = format!("allow:{rule_id}");
+                Ok(false)
+            }
+            AdmissionDecision::Block {
+                policy_version,
+                reason,
+                matched_rules,
+                ..
+            } => {
+                ctx.policy_version = policy_version;
+                ctx.matched_rules = matched_rules;
+                ctx.action = "block";
+                ctx.reason = reason.clone();
+                send_early_response(session, 403, &ctx.request_id, json_mode, &reason).await?;
+                Ok(true)
+            }
+            AdmissionDecision::Pass {
+                policy_version,
+                matched_rules,
+                shadow_hit,
+            } => {
+                ctx.policy_version = policy_version;
+                ctx.matched_rules = matched_rules;
+                if shadow_hit {
+                    ctx.action = "shadow_block";
+                    ctx.reason = "shadow_matched".to_string();
+                }
+                Ok(false)
+            }
+        }
     }
 
     async fn upstream_peer(
@@ -419,6 +478,8 @@ impl ProxyHttp for TwafProxy {
             upstream: ctx.upstream.as_ref().map(|u| u.addr.clone()),
             duration_us: elapsed.as_micros().min(u64::MAX as u128) as u64,
             fail_open: ctx.fail_open_used,
+            policy_version: ctx.policy_version,
+            matched_rules: ctx.matched_rules.clone(),
         });
     }
 }

@@ -133,6 +133,8 @@ mod tests {
                 upstream: Some("127.0.0.1:8081".to_string()),
                 duration_us: 100,
                 fail_open: false,
+                policy_version: 0,
+                matched_rules: Vec::new(),
             });
         }
         assert!(metrics.telemetry_dropped_access_log.load(Ordering::Relaxed) > 0);
@@ -174,6 +176,8 @@ mod tests {
                 upstream: Some("127.0.0.1:18080".to_string()),
                 duration_us: 42,
                 fail_open: false,
+                policy_version: 1,
+                matched_rules: vec!["r1".to_string()],
             });
         }
         // Drop sender and wait briefly for background worker to drain and exit cleanly.

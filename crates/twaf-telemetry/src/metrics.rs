@@ -56,9 +56,17 @@ pub struct MetricsRegistry {
     pub origin_cloaking_blocked: AtomicU64,
     pub framing_rejected: AtomicU64,
     pub telemetry_dropped_access_log: AtomicU64,
+    pub policy_version: AtomicU64,
+    pub policy_reloads_ok: AtomicU64,
+    pub policy_reloads_rejected: AtomicU64,
+    pub policy_blocks: AtomicU64,
+    pub policy_shadow_hits: AtomicU64,
+    pub emergency_list_version: AtomicU64,
+    pub emergency_blocks: AtomicU64,
     pub fail_open_active: AtomicBool,
     pub overload_level: AtomicU8,
     pub p2_headers_latency: LatencyHistogram,
+    pub p2_policy_latency: LatencyHistogram,
     pub total_latency: LatencyHistogram,
 }
 
@@ -73,9 +81,17 @@ impl MetricsRegistry {
             origin_cloaking_blocked: AtomicU64::new(0),
             framing_rejected: AtomicU64::new(0),
             telemetry_dropped_access_log: AtomicU64::new(0),
+            policy_version: AtomicU64::new(0),
+            policy_reloads_ok: AtomicU64::new(0),
+            policy_reloads_rejected: AtomicU64::new(0),
+            policy_blocks: AtomicU64::new(0),
+            policy_shadow_hits: AtomicU64::new(0),
+            emergency_list_version: AtomicU64::new(0),
+            emergency_blocks: AtomicU64::new(0),
             fail_open_active: AtomicBool::new(false),
             overload_level: AtomicU8::new(0),
             p2_headers_latency: LatencyHistogram::default(),
+            p2_policy_latency: LatencyHistogram::default(),
             total_latency: LatencyHistogram::default(),
         }
     }
@@ -181,11 +197,84 @@ impl MetricsRegistry {
 
         let _ = writeln!(
             out,
+            "# HELP twaf_policy_version Currently active policy bundle version"
+        );
+        let _ = writeln!(out, "# TYPE twaf_policy_version gauge");
+        let _ = writeln!(
+            out,
+            "twaf_policy_version {}",
+            self.policy_version.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP twaf_policy_reloads_total Policy bundle reload outcomes"
+        );
+        let _ = writeln!(out, "# TYPE twaf_policy_reloads_total counter");
+        let _ = writeln!(
+            out,
+            "twaf_policy_reloads_total{{result=\"ok\"}} {}",
+            self.policy_reloads_ok.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "twaf_policy_reloads_total{{result=\"rejected\"}} {}",
+            self.policy_reloads_rejected.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP twaf_policy_blocks_total Requests blocked by admission DSL policy rules"
+        );
+        let _ = writeln!(out, "# TYPE twaf_policy_blocks_total counter");
+        let _ = writeln!(
+            out,
+            "twaf_policy_blocks_total {}",
+            self.policy_blocks.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP twaf_policy_shadow_hits_total Requests matched by shadow or non-canary policy rules"
+        );
+        let _ = writeln!(out, "# TYPE twaf_policy_shadow_hits_total counter");
+        let _ = writeln!(
+            out,
+            "twaf_policy_shadow_hits_total {}",
+            self.policy_shadow_hits.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP twaf_emergency_list_version Currently active emergency IP/CIDR list version"
+        );
+        let _ = writeln!(out, "# TYPE twaf_emergency_list_version gauge");
+        let _ = writeln!(
+            out,
+            "twaf_emergency_list_version {}",
+            self.emergency_list_version.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP twaf_emergency_blocks_total Requests blocked by emergency IP/CIDR list"
+        );
+        let _ = writeln!(out, "# TYPE twaf_emergency_blocks_total counter");
+        let _ = writeln!(
+            out,
+            "twaf_emergency_blocks_total {}",
+            self.emergency_blocks.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
             "# HELP twaf_phase_duration_seconds Latency histogram by pipeline phase"
         );
         let _ = writeln!(out, "# TYPE twaf_phase_duration_seconds histogram");
         self.p2_headers_latency
             .render(&mut out, "twaf_phase_duration_seconds", "p2_headers");
+        self.p2_policy_latency
+            .render(&mut out, "twaf_phase_duration_seconds", "p2_policy");
         self.total_latency
             .render(&mut out, "twaf_phase_duration_seconds", "total");
 

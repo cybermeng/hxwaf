@@ -1,18 +1,65 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use twaf_config::{
-    HealthState, OriginCloakingEvaluator, ProxyConfig, RouteConfig, TrustedHopTable,
+use arc_swap::ArcSwap;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use twaf_bundle::{
+    load_bundle_with_lkg, persist_envelope_atomically, verify_and_compile_bundle,
+    CompiledEmergencyList, EmergencyList, SignedBundleEnvelope, CURRENT_SCHEMA_VERSION,
 };
-use twaf_core::{detect_runtime_profile, OverloadLevel, RuntimeProfile};
+use twaf_config::{
+    CidrMatcher, HealthState, OriginCloakingEvaluator, ProxyConfig, RouteConfig, TrustedHopTable,
+};
+use twaf_core::{detect_runtime_profile, CooperativeBudget, OverloadLevel, RuntimeProfile};
+use twaf_dsl::{CompiledPolicySet, EvalContext, PolicyOutcome};
 use twaf_telemetry::{AsyncAccessLogger, MetricsRegistry};
 
-/// Shared lock-free / read-mostly state accessed by Pingora workers and the Admin HTTP service.
+#[derive(Debug)]
+pub struct ActivePolicy {
+    pub version: u64,
+    pub rules: CompiledPolicySet,
+}
+
+impl Default for ActivePolicy {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            rules: CompiledPolicySet::empty(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmissionDecision {
+    Pass {
+        policy_version: u64,
+        matched_rules: Vec<String>,
+        shadow_hit: bool,
+    },
+    Allow {
+        policy_version: u64,
+        rule_id: String,
+    },
+    Block {
+        policy_version: u64,
+        reason: String,
+        matched_rules: Vec<String>,
+        is_emergency: bool,
+    },
+}
+
+/// Shared lock-free / read-mostly state accessed by Pingora workers, sync loop, and Admin/Mode-E HTTP service.
 pub struct SharedState {
     pub config: ProxyConfig,
     pub trusted_hops: TrustedHopTable,
     pub origin_cloaking: OriginCloakingEvaluator,
+    pub never_drop: CidrMatcher,
+    pub active_policy: ArcSwap<ActivePolicy>,
+    pub emergency_list: ArcSwap<CompiledEmergencyList>,
     pub metrics: Arc<MetricsRegistry>,
     pub access_logger: AsyncAccessLogger,
     pub runtime_profile: RuntimeProfile,
@@ -31,6 +78,11 @@ impl SharedState {
         let origin_cloaking = OriginCloakingEvaluator::compile(
             &config.origin_cloaking.allowed_cdn_cidrs,
             &config.origin_cloaking.never_drop_infrastructure_cidrs,
+        )
+        .map_err(|e| e.to_string())?;
+        let never_drop = CidrMatcher::compile(
+            &config.origin_cloaking.never_drop_infrastructure_cidrs,
+            "origin_cloaking.never_drop",
         )
         .map_err(|e| e.to_string())?;
 
@@ -62,11 +114,61 @@ impl SharedState {
             None => AsyncAccessLogger::stdout(config.access_log_capacity, Arc::clone(&metrics)),
         };
 
+        let mut initial_policy = ActivePolicy::default();
+        if let (Some(bundle_src), Some(pub_hex)) = (
+            config.policy.bundle_path.as_deref(),
+            config.policy.public_key_hex.as_deref(),
+        ) {
+            if !bundle_src.starts_with("http://") {
+                let primary = Path::new(bundle_src);
+                let lkg = config.policy.lkg_bundle_path.as_deref().map(Path::new);
+                if primary.exists() || lkg.is_some_and(Path::exists) {
+                    let (verified, from_lkg) = load_bundle_with_lkg(primary, lkg, pub_hex)
+                        .map_err(|e| format!("failed to load initial policy bundle: {e}"))?;
+                    if from_lkg {
+                        eprintln!(
+                            "warning: primary policy bundle failed; recovered v{} from LKG",
+                            verified.manifest.version
+                        );
+                        metrics
+                            .policy_reloads_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    metrics
+                        .policy_version
+                        .store(verified.manifest.version, Ordering::Relaxed);
+                    initial_policy = ActivePolicy {
+                        version: verified.manifest.version,
+                        rules: verified.policy,
+                    };
+                }
+            }
+        }
+
+        let mut initial_emergency = CompiledEmergencyList::empty();
+        if let Some(em_src) = config.policy.emergency_list_path.as_deref() {
+            if !em_src.starts_with("http://") && Path::new(em_src).exists() {
+                if let Ok(raw) = std::fs::read_to_string(em_src) {
+                    if let Ok(list) = serde_json::from_str::<EmergencyList>(&raw) {
+                        if let Ok(compiled) = CompiledEmergencyList::compile(&list, &never_drop) {
+                            metrics
+                                .emergency_list_version
+                                .store(compiled.version, Ordering::Relaxed);
+                            initial_emergency = compiled;
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Arc::new(Self {
             fail_open: AtomicBool::new(config.global_fail_open),
             config,
             trusted_hops,
             origin_cloaking,
+            never_drop,
+            active_policy: ArcSwap::from_pointee(initial_policy),
+            emergency_list: ArcSwap::from_pointee(initial_emergency),
             metrics,
             access_logger,
             runtime_profile,
@@ -76,6 +178,219 @@ impl SharedState {
             req_seq: AtomicU64::new(1),
             rr_counter: AtomicUsize::new(0),
         }))
+    }
+
+    /// Evaluates emergency IP list followed by the lock-free `ArcSwap` admission policy set.
+    pub fn evaluate_admission(&self, ctx: &EvalContext<'_>) -> AdmissionDecision {
+        let p2_policy_start = Instant::now();
+        let now = now_millis();
+
+        let emergency = self.emergency_list.load();
+        let policy = self.active_policy.load();
+        let policy_version = policy.version;
+
+        if let Some(em) = emergency.check(ctx.client_ip, now) {
+            match em.action {
+                twaf_bundle::EmergencyAction::Allow => {
+                    self.metrics
+                        .p2_policy_latency
+                        .observe(p2_policy_start.elapsed());
+                    return AdmissionDecision::Allow {
+                        policy_version,
+                        rule_id: format!("emergency-allow:{}", em.cidr),
+                    };
+                }
+                twaf_bundle::EmergencyAction::Block => {
+                    self.metrics
+                        .emergency_blocks
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .p2_policy_latency
+                        .observe(p2_policy_start.elapsed());
+                    return AdmissionDecision::Block {
+                        policy_version,
+                        reason: if em.reason.is_empty() {
+                            "emergency_ip_blocked".to_string()
+                        } else {
+                            format!("emergency_ip_blocked:{}", em.reason)
+                        },
+                        matched_rules: vec![format!("emergency:{}", em.cidr)],
+                        is_emergency: true,
+                    };
+                }
+            }
+        }
+
+        if policy.rules.is_empty() {
+            self.metrics
+                .p2_policy_latency
+                .observe(p2_policy_start.elapsed());
+            return AdmissionDecision::Pass {
+                policy_version,
+                matched_rules: Vec::new(),
+                shadow_hit: false,
+            };
+        }
+
+        let mut budget = CooperativeBudget::new(2000, Duration::from_millis(2), 16);
+        let eval = policy.rules.evaluate(ctx, &mut budget);
+        let matched_ids: Vec<String> = eval.matched_rules.iter().map(|r| r.id.clone()).collect();
+        let shadow_hit = !eval.shadow_hits.is_empty();
+        if shadow_hit {
+            self.metrics
+                .policy_shadow_hits
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        self.metrics
+            .p2_policy_latency
+            .observe(p2_policy_start.elapsed());
+
+        match eval.outcome {
+            PolicyOutcome::Allow { rule_id } => AdmissionDecision::Allow {
+                policy_version,
+                rule_id,
+            },
+            PolicyOutcome::Block { rule_id } => {
+                self.metrics.policy_blocks.fetch_add(1, Ordering::Relaxed);
+                AdmissionDecision::Block {
+                    policy_version,
+                    reason: format!("policy_blocked:{rule_id}"),
+                    matched_rules: matched_ids,
+                    is_emergency: false,
+                }
+            }
+            PolicyOutcome::Pass => AdmissionDecision::Pass {
+                policy_version,
+                matched_rules: matched_ids,
+                shadow_hit,
+            },
+        }
+    }
+
+    /// Atomically verifies, self-checks, compiles, swaps (`ArcSwap`), and persists an incoming policy bundle.
+    pub fn reload_policy_from_envelope(
+        &self,
+        envelope: &SignedBundleEnvelope,
+    ) -> Result<u64, String> {
+        let Some(pub_hex) = self.config.policy.public_key_hex.as_deref() else {
+            self.metrics
+                .policy_reloads_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return Err("policy.public_key_hex is not configured".to_string());
+        };
+        let current_version = self.active_policy.load().version;
+        let verified = match verify_and_compile_bundle(
+            envelope,
+            current_version,
+            CURRENT_SCHEMA_VERSION,
+            pub_hex,
+            true,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                self.metrics
+                    .policy_reloads_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(err.to_string());
+            }
+        };
+
+        let new_version = verified.manifest.version;
+        self.active_policy.store(Arc::new(ActivePolicy {
+            version: new_version,
+            rules: verified.policy,
+        }));
+        self.metrics
+            .policy_version
+            .store(new_version, Ordering::Relaxed);
+        self.metrics
+            .policy_reloads_ok
+            .fetch_add(1, Ordering::Relaxed);
+
+        if let Some(lkg_path) = self.config.policy.lkg_bundle_path.as_deref() {
+            let _ = persist_envelope_atomically(Path::new(lkg_path), envelope);
+        }
+        Ok(new_version)
+    }
+
+    /// Pulls policy bundle from configured local file or HTTP endpoint; `Ok(true)` if updated.
+    pub async fn reload_policy_from_source(&self) -> Result<bool, String> {
+        let Some(src) = self.config.policy.bundle_path.as_deref() else {
+            return Ok(false);
+        };
+        let raw = fetch_source_text(src).await?;
+        let env: SignedBundleEnvelope = match serde_json::from_str(&raw) {
+            Ok(e) => e,
+            Err(err) => {
+                self.metrics
+                    .policy_reloads_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(format!("invalid bundle JSON: {err}"));
+            }
+        };
+
+        let current_version = self.active_policy.load().version;
+        if env.manifest.version == current_version && current_version != 0 {
+            return Ok(false);
+        }
+        self.reload_policy_from_envelope(&env).map(|_| true)
+    }
+
+    /// Pulls emergency IP/CIDR list from configured file or HTTP endpoint; `Ok(true)` if updated.
+    pub async fn reload_emergency_from_source(&self) -> Result<bool, String> {
+        let Some(src) = self.config.policy.emergency_list_path.as_deref() else {
+            return Ok(false);
+        };
+        if !src.starts_with("http://") && !Path::new(src).exists() {
+            return Ok(false);
+        }
+        let raw = fetch_source_text(src).await?;
+        let list: EmergencyList =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid emergency list JSON: {e}"))?;
+        let current_ver = self.emergency_list.load().version;
+        if list.version == current_ver && current_ver != 0 {
+            return Ok(false);
+        }
+        let compiled =
+            CompiledEmergencyList::compile(&list, &self.never_drop).map_err(|e| e.to_string())?;
+        self.metrics
+            .emergency_list_version
+            .store(compiled.version, Ordering::Relaxed);
+        self.emergency_list.store(Arc::new(compiled));
+        Ok(true)
+    }
+
+    /// Applies an immediate runtime emergency IP/CIDR block (protected by Never-Drop allowlist).
+    pub fn apply_emergency_ban(
+        &self,
+        cidr: &str,
+        ttl_secs: u64,
+        reason: String,
+    ) -> Result<u64, String> {
+        let expires_at_ms = if ttl_secs > 0 {
+            Some(now_millis().saturating_add(ttl_secs.saturating_mul(1000)))
+        } else {
+            None
+        };
+        let current = self.emergency_list.load();
+        let next = current
+            .with_runtime_ban(cidr, expires_at_ms, reason, &self.never_drop)
+            .map_err(|e| e.to_string())?;
+        let ver = next.version;
+        self.metrics
+            .emergency_list_version
+            .store(ver, Ordering::Relaxed);
+        self.emergency_list.store(Arc::new(next));
+        Ok(ver)
+    }
+
+    pub fn clear_emergency_bans(&self) {
+        self.metrics
+            .emergency_list_version
+            .store(0, Ordering::Relaxed);
+        self.emergency_list
+            .store(Arc::new(CompiledEmergencyList::empty()));
     }
 
     pub fn is_fail_open(&self) -> bool {
@@ -140,6 +455,56 @@ impl SharedState {
         }
         self.rr_counter.fetch_add(1, Ordering::Relaxed) % len
     }
+}
+
+async fn fetch_source_text(src: &str) -> Result<String, String> {
+    if let Some(rest) = src.strip_prefix("http://") {
+        let (host_port, path) = match rest.split_once('/') {
+            Some((hp, p)) => (hp, format!("/{p}")),
+            None => (rest, "/".to_string()),
+        };
+        return http_get_plain(host_port, &path).await;
+    }
+    let path = src.to_string();
+    tokio::task::spawn_blocking(move || {
+        std::fs::read_to_string(&path).map_err(|e| format!("read '{path}': {e}"))
+    })
+    .await
+    .map_err(|e| format!("file read task join error: {e}"))?
+}
+
+async fn http_get_plain(host_port: &str, path: &str) -> Result<String, String> {
+    timeout(Duration::from_secs(3), async {
+        let mut stream = TcpStream::connect(host_port)
+            .await
+            .map_err(|e| format!("connect '{host_port}': {e}"))?;
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("write request: {e}"))?;
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .await
+            .map_err(|e| format!("read response: {e}"))?;
+        let text = String::from_utf8_lossy(&raw);
+        let (head, body) = text
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| "malformed HTTP response from policy server".to_string())?;
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if status != 200 {
+            return Err(format!("HTTP {status} from policy server"));
+        }
+        Ok(body.to_string())
+    })
+    .await
+    .map_err(|_| "policy fetch HTTP timeout".to_string())?
 }
 
 pub fn now_millis() -> u64 {

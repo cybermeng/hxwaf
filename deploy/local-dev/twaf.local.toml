@@ -19,7 +19,7 @@ allow_tls_1_2 = false
 enabled = true
 # Deliberately excludes 127.0.0.1 so `cloaked.example.com` blocks direct local calls unless Fail-Open is enabled.
 allowed_cdn_cidrs = ["10.10.0.0/16"]
-never_drop_infrastructure_cidrs = []
+never_drop_infrastructure_cidrs = ["10.10.0.0/16"]
 
 [[trusted_hops]]
 vendor = "cdn-a"

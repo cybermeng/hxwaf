@@ -57,6 +57,35 @@ pub struct RouteConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicySyncConfig {
+    #[serde(default)]
+    pub bundle_path: Option<String>,
+    #[serde(default)]
+    pub lkg_bundle_path: Option<String>,
+    #[serde(default)]
+    pub public_key_hex: Option<String>,
+    #[serde(default)]
+    pub emergency_list_path: Option<String>,
+    #[serde(default = "default_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    #[serde(default = "default_emergency_poll_interval_ms")]
+    pub emergency_poll_interval_ms: u64,
+}
+
+impl Default for PolicySyncConfig {
+    fn default() -> Self {
+        Self {
+            bundle_path: None,
+            lkg_bundle_path: None,
+            public_key_hex: None,
+            emergency_list_path: None,
+            poll_interval_ms: default_poll_interval_ms(),
+            emergency_poll_interval_ms: default_emergency_poll_interval_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyConfig {
     pub listen: String,
     pub admin_listen: String,
@@ -74,6 +103,8 @@ pub struct ProxyConfig {
     pub origin_cloaking: OriginCloakingConfig,
     #[serde(default)]
     pub trusted_hops: Vec<TrustedHopProfile>,
+    #[serde(default)]
+    pub policy: PolicySyncConfig,
     pub routes: Vec<RouteConfig>,
 }
 
@@ -103,6 +134,14 @@ fn default_read_timeout_ms() -> u64 {
 
 fn default_idle_timeout_ms() -> u64 {
     60000
+}
+
+fn default_poll_interval_ms() -> u64 {
+    5000
+}
+
+fn default_emergency_poll_interval_ms() -> u64 {
+    2000
 }
 
 #[derive(Debug, Error)]
@@ -252,6 +291,25 @@ impl ProxyConfig {
             &self.origin_cloaking.never_drop_infrastructure_cidrs,
         )
         .map_err(|e| ConfigLoadError::Validation(e.to_string()))?;
+
+        if let Some(bundle_path) = &self.policy.bundle_path {
+            if bundle_path.trim().is_empty() {
+                return Err(ConfigLoadError::Validation(
+                    "policy.bundle_path must not be empty".to_string(),
+                ));
+            }
+            let pub_hex = self
+                .policy
+                .public_key_hex
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("");
+            if pub_hex.len() != 64 || !pub_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ConfigLoadError::Validation(
+                    "policy.public_key_hex must be a 64-char hex Ed25519 public key when policy.bundle_path is configured".to_string(),
+                ));
+            }
+        }
 
         if self.routes.is_empty() {
             return Err(ConfigLoadError::Validation(

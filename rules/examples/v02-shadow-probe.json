@@ -1,0 +1,27 @@
+{
+  "id": "v02-shadow-sensitive-dotfile",
+  "version": 1,
+  "phase": "P2RequestHeaders",
+  "expr": "http.path matches \"(?i)/(\\\\.env|\\\\.git)\"",
+  "action": "block",
+  "score": 5,
+  "paranoia": 1,
+  "mode": "shadow",
+  "owner": "secops-web",
+  "canary_percent": 100,
+  "priority": 30,
+  "scope": {
+    "host": "api.example.com",
+    "path_prefix": "/"
+  },
+  "tests": {
+    "positive": [
+      "{\"host\":\"api.example.com\",\"uri\":\"/.env\"}",
+      "{\"host\":\"api.example.com\",\"uri\":\"/.GIT/config\"}"
+    ],
+    "negative": [
+      "{\"host\":\"api.example.com\",\"uri\":\"/v1/echo\"}",
+      "{\"host\":\"api.example.com\",\"uri\":\"/healthz\"}"
+    ]
+  }
+}
