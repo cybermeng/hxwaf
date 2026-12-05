@@ -1,0 +1,33 @@
+# macOS
+.DS_Store
+
+# Editors & IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Go
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Logs & Runtime Data
+*.log
+*.pid
+*.sock
+/tmp/
+
+# Local Environment & Secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
