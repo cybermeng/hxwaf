@@ -1,0 +1,3 @@
+GET /search?q=%2527%20union%20select HTTP/1.1
+Host: api.example.com
+Content-Length: 0

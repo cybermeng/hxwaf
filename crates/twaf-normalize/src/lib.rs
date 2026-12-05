@@ -1,0 +1,162 @@
+#![forbid(unsafe_code)]
+
+//! HTTP protocol compliance checks (anti-smuggling) and bounded recursive normalization.
+
+use thiserror::Error;
+use twaf_core::CompatProfile;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum FramingError {
+    #[error("conflicting duplicate Content-Length headers")]
+    ConflictingContentLength,
+    #[error("Content-Length and Transfer-Encoding cannot coexist")]
+    ContentLengthWithTransferEncoding,
+    #[error("illegal CRLF or NUL byte in header")]
+    IllegalControlByte,
+    #[error("header name contains underscore in Strict compat profile")]
+    UnderscoreHeaderRejected,
+}
+
+/// Validates HTTP headers against hard anti-smuggling invariants plus configurable CompatProfile rules.
+pub fn validate_headers(
+    headers: &[(&str, &str)],
+    compat: CompatProfile,
+) -> Result<(), FramingError> {
+    let mut seen_cl: Option<&str> = None;
+    let mut seen_te = false;
+
+    for &(name, value) in headers {
+        if name.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+            || value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+        {
+            return Err(FramingError::IllegalControlByte);
+        }
+        if compat == CompatProfile::Strict && name.contains('_') {
+            return Err(FramingError::UnderscoreHeaderRejected);
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            let trimmed = value.trim();
+            match seen_cl {
+                Some(prev) if prev != trimmed => {
+                    return Err(FramingError::ConflictingContentLength)
+                }
+                None => seen_cl = Some(trimmed),
+                _ => {}
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            seen_te = true;
+        }
+    }
+
+    if seen_cl.is_some() && seen_te {
+        return Err(FramingError::ContentLengthWithTransferEncoding);
+    }
+    Ok(())
+}
+
+/// Outcome of bounded recursive URL decoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeResult {
+    pub bytes: Vec<u8>,
+    pub depth_used: usize,
+    pub decode_depth_exceeded: bool,
+}
+
+/// Decodes percent-encoded bytes up to `max_depth` passes, preserving raw non-UTF-8 bytes.
+pub fn bounded_percent_decode(input: &[u8], max_depth: usize) -> DecodeResult {
+    let mut current = input.to_vec();
+    let mut depth_used = 0usize;
+
+    for _ in 0..max_depth {
+        let (decoded, changed) = percent_decode_once(&current);
+        if !changed {
+            return DecodeResult {
+                bytes: current,
+                depth_used,
+                decode_depth_exceeded: false,
+            };
+        }
+        current = decoded;
+        depth_used += 1;
+    }
+
+    let (_, still_encoded) = percent_decode_once(&current);
+    DecodeResult {
+        bytes: current,
+        depth_used,
+        decode_depth_exceeded: still_encoded,
+    }
+}
+
+fn percent_decode_once(input: &[u8]) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    let mut changed = false;
+
+    while i < input.len() {
+        if input[i] == b'%' && i + 2 < input.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                changed = true;
+                continue;
+            }
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+
+    (out, changed)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_cl_te_smuggling_and_conflicting_cl() {
+        let cl_te = [("Content-Length", "5"), ("Transfer-Encoding", "chunked")];
+        assert_eq!(
+            validate_headers(&cl_te, CompatProfile::LegacyCompat),
+            Err(FramingError::ContentLengthWithTransferEncoding)
+        );
+
+        let dup_cl = [("Content-Length", "5"), ("Content-Length", "10")];
+        assert_eq!(
+            validate_headers(&dup_cl, CompatProfile::Balanced),
+            Err(FramingError::ConflictingContentLength)
+        );
+    }
+
+    #[test]
+    fn underscore_header_depends_on_compat_profile() {
+        let headers = [("X_Custom_Token", "abc")];
+        assert_eq!(
+            validate_headers(&headers, CompatProfile::Strict),
+            Err(FramingError::UnderscoreHeaderRejected)
+        );
+        assert_eq!(validate_headers(&headers, CompatProfile::Balanced), Ok(()));
+    }
+
+    #[test]
+    fn bounded_decode_flags_depth_exceeded() {
+        // 4 layers of % encoding for "'"
+        let res = bounded_percent_decode(b"%25252527", 3);
+        assert!(res.decode_depth_exceeded);
+        assert_eq!(res.depth_used, 3);
+        assert_eq!(res.bytes, b"%27");
+
+        let ok = bounded_percent_decode(b"%2527", 3);
+        assert!(!ok.decode_depth_exceeded);
+        assert_eq!(ok.bytes, b"'");
+    }
+}

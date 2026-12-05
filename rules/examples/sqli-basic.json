@@ -1,0 +1,21 @@
+{
+  "id": "twaf-sqli-100231",
+  "version": 1,
+  "phase": "P3RequestBody",
+  "expr": "any(http.request.args.values[*] contains \"union select\")",
+  "action": "score",
+  "score": 5,
+  "paranoia": 1,
+  "mode": "shadow",
+  "owner": "secops-web",
+  "tests": {
+    "positive": [
+      "id=1 union select 1,2,3",
+      "q=foo UNION SELECT password FROM users"
+    ],
+    "negative": [
+      "q=union station select seat",
+      "article=labor union committee selects chair"
+    ]
+  }
+}

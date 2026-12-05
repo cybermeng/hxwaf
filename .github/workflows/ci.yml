@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  docs-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Markdown links and heading anchors
+        run: |
+          python3 - <<'EOF'
+          import re, pathlib
+          def slugify(h):
+              h = h.strip().lower()
+              h = re.sub(r"[^\w\u4e00-\u9fff\- ]", "", h)
+              return h.replace(" ", "-")
+          root = pathlib.Path(".")
+          files = sorted(list(root.glob("*.md")) + list(root.glob("docs/**/*.md")))
+          anchors = {f.resolve(): {slugify(m.group(1)) for line in f.read_text(encoding="utf-8").splitlines() for m in [re.match(r"^#{1,6}\s+(.*)$", line)] if m} for f in files}
+          for f in files:
+              for m in re.finditer(r"\[[^\]]+\]\(([^)#]*)(#[^)]+)?\)", f.read_text(encoding="utf-8")):
+                  rel, anc = m.group(1), m.group(2)
+                  if rel.startswith(("http://", "https://", "mailto:")): continue
+                  t = (f.parent / rel).resolve() if rel else f.resolve()
+                  assert t.exists(), f"Missing file {rel} in {f}"
+                  if anc: assert anc[1:] in anchors[t], f"Missing anchor {rel}{anc} in {f}"
+          print(f"Verified {len(files)} markdown files successfully.")
+          EOF
+
+  rust-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo run -p twaf-rule-test -- rules/examples
+      - run: cargo run -p twaf-proxy -- --detect-profile
+
+  go-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: control-plane/go.sum
+      - name: Vet and test Go control-plane
+        working-directory: control-plane
+        run: |
+          go vet ./...
+          go test -race ./...
+
+  proto-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: bufbuild/buf-setup-action@v1
+      - name: Lint protobuf schemas
+        working-directory: proto
+        run: buf lint

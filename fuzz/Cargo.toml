@@ -1,0 +1,20 @@
+[package]
+name = "twaf-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+twaf-core = { path = "../crates/twaf-core" }
+twaf-normalize = { path = "../crates/twaf-normalize" }
+
+[[bin]]
+name = "http_normalize"
+path = "fuzz_targets/http_normalize.rs"
+test = false
+doc = false
+bench = false
