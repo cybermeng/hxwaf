@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package twaf.v1;
 
-option go_package = "github.com/cybermeng/twaf/control-plane/gen/twaf/v1;twafv1";
+option go_package = "twaf/control-plane/gen/twaf/v1;twafv1";
 
 message SecurityEvent {
   string request_id = 1;
