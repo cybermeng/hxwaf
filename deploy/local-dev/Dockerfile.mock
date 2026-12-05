@@ -1,0 +1,10 @@
+FROM golang:1.24-alpine AS builder
+WORKDIR /src
+COPY deploy/local-dev/mock-upstream/ .
+RUN CGO_ENABLED=0 go build -o /out/mock-upstream .
+
+FROM alpine:3.20
+COPY --from=builder /out/mock-upstream /usr/local/bin/mock-upstream
+EXPOSE 18080
+ENTRYPOINT ["/usr/local/bin/mock-upstream"]
+CMD ["--listen", "0.0.0.0:18080"]

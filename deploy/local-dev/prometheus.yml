@@ -1,0 +1,7 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: "twaf-proxy"
+    static_configs:
+      - targets: ["twaf-proxy:9090"]

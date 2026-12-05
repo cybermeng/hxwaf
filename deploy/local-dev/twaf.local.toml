@@ -1,0 +1,82 @@
+# Local native dev configuration for TWAF v0.1 (HTTP + BoringSSL HTTPS/H2 + Admin)
+
+listen = "127.0.0.1:18088"
+admin_listen = "127.0.0.1:19090"
+max_header_bytes = 65536
+access_log_capacity = 8192
+access_log_path = "deploy/local-dev/twaf-access.log"
+global_fail_open = false
+
+[tls]
+listen = "127.0.0.1:18443"
+cert_path = "deploy/local-dev/certs/server.crt"
+key_path = "deploy/local-dev/certs/server.key"
+enable_h2 = true
+prefer_pq_kex = true
+allow_tls_1_2 = true
+
+[origin_cloaking]
+enabled = true
+# Deliberately excludes 127.0.0.1 so `cloaked.example.com` blocks direct local calls unless Fail-Open is enabled.
+allowed_cdn_cidrs = ["10.10.0.0/16"]
+never_drop_infrastructure_cidrs = []
+
+[[trusted_hops]]
+vendor = "cdn-a"
+cidrs = ["127.0.0.0/8"]
+real_ip_headers = ["X-CDN-A-IP", "X-Forwarded-For"]
+trust_proxy_protocol = false
+ja4_passthrough_header = "X-CDN-JA4"
+cdn_strip_headers = ["Via", "CDN-Loop"]
+
+[[trusted_hops]]
+vendor = "cdn-b"
+cidrs = ["10.20.0.0/16"]
+real_ip_headers = ["X-CDN-B-IP", "X-Forwarded-For"]
+trust_proxy_protocol = false
+cdn_strip_headers = ["Via"]
+
+[[routes]]
+id = "api-balanced"
+host = "api.example.com"
+path_prefix = "/"
+require_cdn_origin = false
+compat_profile = "Balanced"
+backend_profile = "NginxGo"
+
+  [[routes.upstreams]]
+  addr = "127.0.0.1:18080"
+  tls = false
+  connect_timeout_ms = 1000
+  read_timeout_ms = 15000
+  idle_timeout_ms = 60000
+
+[[routes]]
+id = "strict-api"
+host = "strict.example.com"
+path_prefix = "/"
+require_cdn_origin = false
+compat_profile = "Strict"
+backend_profile = "NginxGo"
+
+  [[routes.upstreams]]
+  addr = "127.0.0.1:18080"
+  tls = false
+  connect_timeout_ms = 1000
+  read_timeout_ms = 15000
+  idle_timeout_ms = 60000
+
+[[routes]]
+id = "cloaked-origin"
+host = "cloaked.example.com"
+path_prefix = "/"
+require_cdn_origin = true
+compat_profile = "Balanced"
+backend_profile = "NginxGo"
+
+  [[routes.upstreams]]
+  addr = "127.0.0.1:18080"
+  tls = false
+  connect_timeout_ms = 1000
+  read_timeout_ms = 15000
+  idle_timeout_ms = 60000

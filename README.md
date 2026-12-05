@@ -22,6 +22,7 @@
 | [部署架构](docs/DEPLOYMENT.md) | 接入模式、全局拓扑、Cell、L4、节点规格、容量规划、发布流水线、接入流程 |
 | [遗留与复杂部署适配指南](docs/LEGACY_ADAPTATION.md) | 4 级环境画像、拓扑能力矩阵、C+/E/F 过渡模式、多 CDN/L4/协议/编码兼容、旧 WAF 迁移、离线部署 |
 | [验证与测试方案及实施计划](docs/TESTING_AND_VALIDATION.md) | 七层验证金字塔、三机压测床、保真回放、多后端差分、攻防/误报口径、混沌清单、M0~v1.0 测试计划 |
+| [本地一键测试套件](deploy/local-dev/README.md) | 零 Docker 本机一键启动/冒烟脚本 + Docker Compose 多 CDN/Prometheus 仿真栈 |
 | [运维手册](docs/OPERATIONS.md) | SLO、指标、日志、告警、Kill Switch、Runbook、变更管理、演练 |
 | [路线图](docs/ROADMAP.md) | **M0 ~ M5 六大交付里程碑**、M0 ~ v1.0 分版本范围、生产验证、验收门禁与回滚方案 |
 | [技术雷达](docs/TECH_RADAR.md) | Adopt / Trial / Assess / Hold 与复审机制 |

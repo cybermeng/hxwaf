@@ -1,0 +1,83 @@
+services:
+  mock-upstream:
+    build:
+      context: ../..
+      dockerfile: deploy/local-dev/Dockerfile.mock
+    networks:
+      backend_net:
+        ipv4_address: 172.28.30.10
+
+  twaf-proxy:
+    build:
+      context: ../..
+      dockerfile: deploy/local-dev/Dockerfile.twaf
+    command:
+      - "--config"
+      - "/etc/twaf/twaf.toml"
+      - "--lkg-path"
+      - "/tmp/twaf.lkg.json"
+    depends_on:
+      - mock-upstream
+    ports:
+      - "18088:8080"   # Direct origin port (tests Origin Cloaking block)
+      - "18443:8443"   # BoringSSL HTTPS/H2 port
+      - "19090:9090"   # Admin /metrics /readyz
+    volumes:
+      - ./twaf.docker.toml:/etc/twaf/twaf.toml:ro
+      - ./certs:/etc/twaf/certs:ro
+    networks:
+      cdn_a_net:
+        ipv4_address: 172.28.10.100
+      cdn_b_net:
+        ipv4_address: 172.28.20.100
+      backend_net:
+        ipv4_address: 172.28.30.100
+
+  cdn-a:
+    image: nginx:1.27-alpine
+    depends_on:
+      - twaf-proxy
+    ports:
+      - "18101:80"     # Simulated CDN-A ingress (172.28.10.0/24)
+    volumes:
+      - ./cdn-sim/cdn-a.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      cdn_a_net:
+        ipv4_address: 172.28.10.20
+
+  cdn-b:
+    image: nginx:1.27-alpine
+    depends_on:
+      - twaf-proxy
+    ports:
+      - "18102:80"     # Simulated CDN-B ingress (172.28.20.0/24)
+    volumes:
+      - ./cdn-sim/cdn-b.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      cdn_b_net:
+        ipv4_address: 172.28.20.20
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    depends_on:
+      - twaf-proxy
+    ports:
+      - "19091:9090"   # Prometheus UI
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    networks:
+      - backend_net
+
+networks:
+  cdn_a_net:
+    ipam:
+      config:
+        - subnet: 172.28.10.0/24
+  cdn_b_net:
+    ipam:
+      config:
+        - subnet: 172.28.20.0/24
+  backend_net:
+    ipam:
+      config:
+        - subnet: 172.28.30.0/24
