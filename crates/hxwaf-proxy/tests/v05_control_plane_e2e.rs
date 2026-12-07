@@ -201,6 +201,7 @@ fn build_test_config(cp_addr: &str, lkg_path: &std::path::Path) -> ProxyConfig {
         listen: "127.0.0.1:0".to_string(),
         admin_listen: "127.0.0.1:0".to_string(),
         admin_auth_token: None,
+        t1k_listen: None,
         tls: None,
         max_header_bytes: 65536,
         access_log_capacity: 256,

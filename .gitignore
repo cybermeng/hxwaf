@@ -36,3 +36,4 @@ deploy/local-dev/policy/
 deploy/local-dev/*.log
 deploy/local-dev/*.lkg.json
 deploy/local-dev/.lite-run/
+plugin/waf-plugin/

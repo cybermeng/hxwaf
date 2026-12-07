@@ -7,6 +7,7 @@ pub mod counter;
 pub mod proxy;
 pub mod state;
 pub mod sync;
+pub mod t1k;
 
 pub use admin::{serve_admin, AdminBackgroundService};
 pub use counter::AsyncCounterReporter;
@@ -16,6 +17,7 @@ use pingora::tls::ssl::SslVersion;
 pub use proxy::HxwafProxy;
 pub use state::SharedState;
 pub use sync::PolicySyncBackgroundService;
+pub use t1k::{serve_t1k, T1kBackgroundService};
 
 /// Builds BoringSSL `TlsSettings` applying TLS protocol version bounds, ALPN HTTP/2,
 /// and hybrid post-quantum key exchange (`X25519MLKEM768` with classical fallback).

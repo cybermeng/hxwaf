@@ -266,6 +266,9 @@ pub struct ProxyConfig {
     pub admin_listen: String,
     #[serde(default)]
     pub admin_auth_token: Option<String>,
+    /// Optional Mode E binary TLV listener compatible with `plugin/waf-plugin` (T1K `Proto:2`), e.g. `127.0.0.1:8000`.
+    #[serde(default)]
+    pub t1k_listen: Option<String>,
     #[serde(default)]
     pub tls: Option<TlsListenConfig>,
     #[serde(default = "default_max_header_bytes")]
@@ -475,6 +478,36 @@ impl ProxyConfig {
                 "admin_auth_token (>= 16 chars) is required when admin_listen is non-loopback"
                     .to_string(),
             ));
+        }
+        if let Some(t1k_addr) = &self.t1k_listen {
+            let t1k_sa = t1k_addr.parse::<SocketAddr>().map_err(|_| {
+                ConfigLoadError::Validation(format!(
+                    "t1k_listen '{t1k_addr}' must be a valid IP:port socket address"
+                ))
+            })?;
+            if let Ok(listen_sa) = self.listen.parse::<SocketAddr>() {
+                if t1k_sa.port() != 0 && t1k_sa == listen_sa {
+                    return Err(ConfigLoadError::Validation(
+                        "t1k_listen must not conflict with listen".to_string(),
+                    ));
+                }
+            }
+            if t1k_sa.port() != 0 && t1k_sa == admin_sa {
+                return Err(ConfigLoadError::Validation(
+                    "t1k_listen must not conflict with admin_listen".to_string(),
+                ));
+            }
+            if let Some(tls_sa) = self
+                .tls
+                .as_ref()
+                .and_then(|t| t.listen.parse::<SocketAddr>().ok())
+            {
+                if t1k_sa.port() != 0 && t1k_sa == tls_sa {
+                    return Err(ConfigLoadError::Validation(
+                        "t1k_listen must not conflict with tls.listen".to_string(),
+                    ));
+                }
+            }
         }
         if let Some(tls) = &self.tls {
             if tls.listen.parse::<SocketAddr>().is_err() {

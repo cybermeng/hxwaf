@@ -77,7 +77,7 @@ flowchart LR
    - **限制**：无法拦截首包攻击（如单次 SQLi 漏洞利用），仅适合防扫描、CC、撞库与爬虫。
 2. **模式 E（存量网关外置鉴权检查：Ext-Authz / Auth-Subrequest）**：
    - **适用**：Nginx/OpenResty、Envoy、HAProxy、API 网关已深度绑定路由/Lua 逻辑，无法在前端再加一层代理。
-   - **机制**：存量网关保留在流量主路，通过标准接口（Envoy `ext_authz` gRPC、Nginx `auth_request` / 轻量 Lua hook、HAProxy SPOE）在请求放行前异步调用本机/同机柜 HXWAF 决策服务（UDS 或高速 gRPC）。
+   - **机制**：存量网关保留在流量主路，通过标准接口（Nginx `auth_request` / OpenResty Lua 调用 `/authz`、Envoy `ext_authz` gRPC（规划）、HAProxy SPOE（规划））在请求放行前异步调用本机/同机柜 HXWAF 决策服务；Nginx / OpenResty 完整协议与模板见 [Mode E 交互协议规范](MODE_E_NGINX_PROTOCOL.md)。
    - **要求**：严格配置网关侧 `fail-open` 超时（如 3~5ms），确保 HXWAF 异常时网关直接放行。
 3. **模式 F（混合 VIP 的 L4 SNI 分流与不解密直通）**：
    - **适用**：历史原因导致同一 VIP/端口同时承载现代 HTTP、老旧自定义 TCP 协议、或强绑定客户端证书且禁止中间人解密的业务。

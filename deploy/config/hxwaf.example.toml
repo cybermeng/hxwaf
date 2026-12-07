@@ -4,6 +4,8 @@ listen = "0.0.0.0:8080"
 admin_listen = "127.0.0.1:9090"
 # Required (>= 16 chars) when admin_listen is non-loopback:
 # admin_auth_token = "change-me-strong-admin-token-16chars"
+# Optional Mode E binary TLV listener compatible with plugin/waf-plugin (T1K Proto:2):
+# t1k_listen = "127.0.0.1:8000"
 max_header_bytes = 65536
 access_log_capacity = 16384
 global_fail_open = false

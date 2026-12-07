@@ -226,6 +226,7 @@ mod tests {
             listen: "127.0.0.1:8080".to_string(),
             admin_listen: "127.0.0.1:9090".to_string(),
             admin_auth_token: None,
+            t1k_listen: None,
             tls: None,
             max_header_bytes: 65536,
             access_log_capacity: 1024,
@@ -398,6 +399,7 @@ mod tests {
             listen: "127.0.0.1:8080".to_string(),
             admin_listen: "127.0.0.1:9090".to_string(),
             admin_auth_token: None,
+            t1k_listen: None,
             tls: None,
             max_header_bytes: 65536,
             access_log_capacity: 1024,
@@ -544,5 +546,24 @@ mod tests {
 
         sem_cfg.counter_sync.auth_token = Some("good-token".to_string());
         assert!(sem_cfg.validate().is_ok());
+
+        // Mode E T1K listener validation checks.
+        sem_cfg.t1k_listen = Some("not-an-addr".to_string());
+        assert!(sem_cfg.validate().is_err());
+        sem_cfg.t1k_listen = Some("127.0.0.1:9090".to_string());
+        assert!(sem_cfg.validate().is_err());
+        sem_cfg.t1k_listen = Some("127.0.0.1:8000".to_string());
+        assert!(sem_cfg.validate().is_ok());
+
+        sem_cfg.tls = Some(TlsListenConfig {
+            listen: "127.0.0.1:8443".to_string(),
+            cert_path: "cert.pem".to_string(),
+            key_path: "key.pem".to_string(),
+            enable_h2: true,
+            prefer_pq_kex: true,
+            allow_tls_1_2: false,
+        });
+        sem_cfg.t1k_listen = Some("127.0.0.1:8443".to_string());
+        assert!(sem_cfg.validate().is_err());
     }
 }

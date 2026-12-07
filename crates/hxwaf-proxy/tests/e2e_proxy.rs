@@ -285,6 +285,7 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
         listen: proxy_addr.clone(),
         admin_listen: admin_addr.clone(),
         admin_auth_token: None,
+        t1k_listen: None,
         tls: None,
         max_header_bytes: 65536,
         access_log_capacity: 1024,

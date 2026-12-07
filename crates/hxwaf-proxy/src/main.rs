@@ -11,7 +11,7 @@ use hxwaf_config::{load_config_with_lkg, ConfigSource, HealthState};
 use hxwaf_core::{detect_runtime_profile, OverloadLevel};
 use hxwaf_proxy::{
     build_tls_settings, AdminBackgroundService, HxwafProxy, PolicySyncBackgroundService,
-    SharedState,
+    SharedState, T1kBackgroundService,
 };
 use pingora::prelude::*;
 use pingora::services::background::GenBackgroundService;
@@ -121,6 +121,7 @@ fn main() -> ExitCode {
 
     let listen_addr = cfg.listen.clone();
     let admin_addr = cfg.admin_listen.clone();
+    let t1k_addr = cfg.t1k_listen.clone();
     let tls_cfg = cfg.tls.clone();
 
     let state = match SharedState::from_config(cfg) {
@@ -171,11 +172,23 @@ fn main() -> ExitCode {
 
     let sync_service = GenBackgroundService::new(
         "hxwaf-policy-sync".to_string(),
-        Arc::new(PolicySyncBackgroundService { state }),
+        Arc::new(PolicySyncBackgroundService {
+            state: Arc::clone(&state),
+        }),
     );
 
     server.add_service(proxy_service);
     server.add_service(admin_service);
+    if let Some(addr) = t1k_addr {
+        let t1k_service = GenBackgroundService::new(
+            "hxwaf-t1k".to_string(),
+            Arc::new(T1kBackgroundService {
+                listen_addr: addr,
+                state: Arc::clone(&state),
+            }),
+        );
+        server.add_service(t1k_service);
+    }
     server.add_service(sync_service);
     server.run_forever();
 }

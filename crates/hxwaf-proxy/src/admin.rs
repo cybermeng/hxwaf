@@ -263,7 +263,7 @@ fn resolve_mode_e_client_ip(state: &SharedState, headers: &[(&str, &str)]) -> Ip
     IpAddr::V4(Ipv4Addr::LOCALHOST)
 }
 
-fn sanitize_header_value(val: &str) -> String {
+pub(crate) fn sanitize_header_value(val: &str) -> String {
     val.chars()
         .filter(|&c| c != '\r' && c != '\n' && c != '\0')
         .collect()
@@ -301,11 +301,11 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-struct AdminResponse {
-    status: u16,
-    content_type: &'static str,
-    body: String,
-    extra_headers: Vec<(String, String)>,
+pub(crate) struct AdminResponse {
+    pub(crate) status: u16,
+    pub(crate) content_type: &'static str,
+    pub(crate) body: String,
+    pub(crate) extra_headers: Vec<(String, String)>,
 }
 
 impl AdminResponse {
@@ -318,7 +318,7 @@ impl AdminResponse {
         }
     }
 
-    fn json(status: u16, body: impl Into<String>) -> Self {
+    pub(crate) fn json(status: u16, body: impl Into<String>) -> Self {
         Self {
             status,
             content_type: "application/json",
@@ -328,7 +328,7 @@ impl AdminResponse {
     }
 }
 
-fn handle_mode_e_authz(
+pub(crate) fn handle_mode_e_authz(
     state: &SharedState,
     headers: &[(&str, &str)],
     body: &[u8],

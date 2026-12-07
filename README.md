@@ -21,6 +21,7 @@
 | [技术架构](docs/TECHNICAL_ARCHITECTURE.md) | NFR、组件、流水线、规则引擎、分发、扩展性、降级、自身安全、基准规范 |
 | [部署架构](docs/DEPLOYMENT.md) | 接入模式、全局拓扑、Cell、L4、节点规格、容量规划、发布流水线、接入流程 |
 | [遗留与复杂部署适配指南](docs/LEGACY_ADAPTATION.md) | 4 级环境画像、拓扑能力矩阵、C+/E/F 过渡模式、多 CDN/L4/协议/编码兼容、旧 WAF 迁移、离线部署 |
+| [Mode E（Nginx/OpenResty）交互协议](docs/MODE_E_NGINX_PROTOCOL.md) | `/authz` 外置鉴权协议契约、状态码/响应头规范与 Nginx `auth_request`/OpenResty Lua 模板 |
 | [验证与测试方案及实施计划](docs/TESTING_AND_VALIDATION.md) | 七层验证金字塔、三机压测床、保真回放、多后端差分、攻防/误报口径、混沌清单、M0~v1.0 测试计划 |
 | [本地一键测试套件](deploy/local-dev/README.md) | 零 Docker 本机一键启动/冒烟脚本 + Docker Compose 多 CDN/Prometheus 仿真栈 |
 | [可观测性部署方案（Lite DuckDB / ClickHouse）](deploy/observability/README.md) | 零 Kafka/ClickHouse 的 Vector + Parquet/DuckDB 轻量分析栈与 ClickHouse 模板 |
