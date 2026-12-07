@@ -92,25 +92,24 @@ flowchart LR
 
 ```text
 hxwaf/
-├── crates/                      # Rust 数据面（Cargo workspace）
-│   ├── hxwaf-proxy/              # 主二进制（Pingora 集成、Origin Cloaking、生命周期、Admin API）
-│   ├── hxwaf-core/               # 请求上下文、阶段、信号、动作、预算
-│   ├── hxwaf-dsl/                # 规则 DSL：解析、类型检查、编译至 IR（同时供 Go 控制面调用）
-│   ├── hxwaf-engine/             # IR 执行器、规则集组合、异常评分、豁免
-│   ├── hxwaf-match/              # Vectorscan 封装（FFI 隔离）、AC、regex-automata
-│   ├── hxwaf-normalize/          # 解码、JSON/Form/Multipart/XML 有界解析、后端画像
-│   ├── hxwaf-detect/             # 语义检测器（SQLi/XSS/RCE/路径穿越）
-│   ├── hxwaf-ratelimit/          # GCRA、键空间管理、热点跨节点快通广播
-│   ├── hxwaf-fingerprint/        # CDN 归一化 JA4H、透传/原生 JA4、直连 JA4T（内部默认启用 ja4plus）
-│   ├── hxwaf-config/             # 策略包 Schema、验签、兼容性、LKG
-│   ├── hxwaf-telemetry/          # 指标、事件、采样日志、Trace
-│   ├── hxwaf-ebpf/               # eBPF 用户态加载器（Aya）
-│   └── hxwaf-ebpf-prog/          # eBPF 内核程序（XDP/TC）
-├── control-plane/               # Go 控制面
-├── proto/                       # Protobuf 契约（buf lint + breaking 检查）
-├── rules/                       # 托管规则源码 + 每条规则的正/负样本用例
-├── tools/                       # hxwafctl、bench、replay、rule-test、fuzz 语料
-├── deploy/                      # systemd、Ansible、Helm、Terraform、内核调优
+├── crates/                      # Rust 数据面（Cargo workspace，全部 #![forbid(unsafe_code)]）
+│   ├── hxwaf-proxy/             # 主二进制（Pingora 集成、Origin Cloaking、生命周期、Admin API、异步计数）
+│   ├── hxwaf-core/              # 请求上下文、阶段、信号、动作、合作预算、过载滞回
+│   ├── hxwaf-dsl/               # 规则 DSL：解析、无回溯校验、编译与自检
+│   ├── hxwaf-engine/            # 语义检测器（SQLi/XSS/CMDi）、异常评分、熔断、豁免
+│   ├── hxwaf-match/             # AC + regex-automata 两阶段匹配（预留 Vectorscan FFI 隔离扩展）
+│   ├── hxwaf-normalize/         # 解码、GBK 转码、JSON/Form/Multipart/XML 有界解析、后端画像
+│   ├── hxwaf-ratelimit/         # GCRA、有界键空间、跨节点 UDP 热点快通广播
+│   ├── hxwaf-bundle/            # 签名策略包校验/LKG、紧急名单与增量 Delta
+│   ├── hxwaf-config/            # 策略/代理配置 Schema、严格校验、LKG 回退
+│   ├── hxwaf-telemetry/         # 指标、OCSF 安全事件、非阻塞异步访问日志
+│   ├── hxwaf-fingerprint/       #（规划 v0.7）CDN 归一化 JA4H、透传/原生 JA4、直连 JA4T
+│   └── hxwaf-ebpf*/             #（规划 v0.6）Aya XDP 用户态加载器与内核程序
+├── control-plane/               # Go 控制面（纯 stdlib HTTP：4-eyes、RBAC、ACA、Scheme-C 计数、Delta）
+├── proto/                       # Protobuf 契约
+├── rules/                       # examples / managed / crs-v4 规则源码与正负样本用例
+├── tools/                       # hxwafctl、hxwaf-rule-test、hxwaf-replay、hxwaf-migrate、bench
+├── deploy/                      # local-dev、observability（ClickHouse & Lite DuckDB）、systemd、sysctl
 └── docs/
 ```
 
@@ -410,7 +409,7 @@ stateDiagram-v2
 | 安全事件 | Protobuf → Kafka；可映射 **OCSF** | 便于对接 SIEM |
 | 指标 | Prometheus / OTLP | 严格控制标签基数 |
 | Trace | W3C `traceparent` | 透传并记录 WAF 阶段 Span |
-| 本地管理 | UDS（`hxwafctl`） | Kill Switch、状态、配置 Dump |
+| 本地管理 | Admin HTTP（`hxwafctl --admin http://127.0.0.1:9090`，非回环需 `admin_auth_token`；后续可扩展 UDS） | Kill Switch、状态、紧急封禁、重载、Explainer |
 
 ---
 

@@ -295,3 +295,37 @@ func TestV05FullLifecycleRolloutCounterAutoBanAndDeltaChannel(t *testing.T) {
 		t.Fatalf("expected compact delete for 203.0.113.88/32, got %+v", delDelta)
 	}
 }
+
+func TestRootIndexJSONHTMLAndUnknown404(t *testing.T) {
+	priv, pub, err := bundle.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+	store, err := cp.NewStore(priv, pub, []string{"10.10.0.0/16"})
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	srv := NewServer(store, rollout.NewController(store), counter.NewAggregator(store, 256), nil)
+
+	rJSON := doJSONReq(t, srv, "GET", "/", "", nil)
+	if rJSON.Code != http.StatusOK ||
+		!bytes.Contains(rJSON.Body.Bytes(), []byte(`"hxwaf-cp"`)) ||
+		!bytes.Contains(rJSON.Body.Bytes(), []byte(`/api/v1/versions`)) {
+		t.Fatalf("unexpected root JSON response: %d %s", rJSON.Code, rJSON.Body.String())
+	}
+
+	reqHTML := httptest.NewRequest("GET", "/", nil)
+	reqHTML.Header.Set("Accept", "text/html,application/xhtml+xml")
+	recHTML := httptest.NewRecorder()
+	srv.ServeHTTP(recHTML, reqHTML)
+	if recHTML.Code != http.StatusOK ||
+		!bytes.Contains([]byte(recHTML.Header().Get("Content-Type")), []byte("text/html")) ||
+		!bytes.Contains(recHTML.Body.Bytes(), []byte("HXWAF Control Plane")) {
+		t.Fatalf("unexpected root HTML response: %d ct=%s", recHTML.Code, recHTML.Header().Get("Content-Type"))
+	}
+
+	r404 := doJSONReq(t, srv, "GET", "/does-not-exist", "", nil)
+	if r404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown path, got %d", r404.Code)
+	}
+}

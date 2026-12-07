@@ -1,7 +1,8 @@
-# Docker Compose multi-CDN topology configuration for HXWAF v0.1
+# Docker Compose multi-CDN topology configuration for HXWAF v0.5
 
 listen = "0.0.0.0:8080"
 admin_listen = "0.0.0.0:9090"
+admin_auth_token = "local-docker-dev-admin-token-16c"
 max_header_bytes = 65536
 access_log_capacity = 16384
 global_fail_open = false

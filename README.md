@@ -23,6 +23,7 @@
 | [遗留与复杂部署适配指南](docs/LEGACY_ADAPTATION.md) | 4 级环境画像、拓扑能力矩阵、C+/E/F 过渡模式、多 CDN/L4/协议/编码兼容、旧 WAF 迁移、离线部署 |
 | [验证与测试方案及实施计划](docs/TESTING_AND_VALIDATION.md) | 七层验证金字塔、三机压测床、保真回放、多后端差分、攻防/误报口径、混沌清单、M0~v1.0 测试计划 |
 | [本地一键测试套件](deploy/local-dev/README.md) | 零 Docker 本机一键启动/冒烟脚本 + Docker Compose 多 CDN/Prometheus 仿真栈 |
+| [可观测性部署方案（Lite DuckDB / ClickHouse）](deploy/observability/README.md) | 零 Kafka/ClickHouse 的 Vector + Parquet/DuckDB 轻量分析栈与 ClickHouse 模板 |
 | [运维手册](docs/OPERATIONS.md) | SLO、指标、日志、告警、Kill Switch、Runbook、变更管理、演练 |
 | [路线图](docs/ROADMAP.md) | **M0 ~ M5 六大交付里程碑**、M0 ~ v1.0 分版本范围、生产验证、验收门禁与回滚方案 |
 | [技术雷达](docs/TECH_RADAR.md) | Adopt / Trial / Assess / Hold 与复审机制 |
@@ -37,8 +38,8 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 1 | **数据面技术栈** | **Rust + Pingora** | 多线程异步共享全局连接池，规则/语义检测原生内联，零跨 ABI 拷贝开销 | [0001](docs/adr/0001-data-plane-rust-pingora.md) |
 | 2 | **v0.1 生产验证形态** | **真实流量灰度** | 预发 168h 烤机通过后，经 **CDN 回源源站池切入 0.1% → 1% 真实流量**（全 Shadow + 回源健康探测秒级自动切回原源站） | [0008](docs/adr/0008-cdn-fronted-architecture.md) · [部署 §2](docs/DEPLOYMENT.md#2-接入位置与部署模式) |
-| 3 | **控制面开发语言** | **Go** | Go 实现控制面编排/RBAC/ACA 发布；DSL 编译器保持 Rust 单一实现供 Go 调用，杜绝语义漂移 | [0004](docs/adr/0004-control-plane-and-distribution.md) |
+| 3 | **控制面开发语言** | **Go** | Go stdlib 实现控制面编排/RBAC/4-eyes/ACA/计数聚合；规则载体先经 Go 结构校验，完整 DSL 编译与正负样本自检由数据面 `hxwaf-bundle` / `hxwafctl` 单一 Rust 实现完成（后续可扩展至 CGO/Wasm） | [0004](docs/adr/0004-control-plane-and-distribution.md) |
 | 4 | **产品定位与许可** | **企业内部自用** | 符合 FoxIO License 1.1 内部使用条款，默认启用 `ja4plus`（`JA4H`/`JA4T`）并保留 feature 隔离与源码署名 | [0006](docs/adr/0006-fingerprint-licensing.md) |
 | 5 | **前置流量拓扑** | **前置有 CDN** | 默认开启**源站隐身（Origin Cloaking）**与多 CDN 右起可信跳 IP 提取；启用剥离 CDN 注入头后的 `JA4H` + CDN 透传 `JA4`；v0.3 引入跨节点热点限流快通广播 | [0008](docs/adr/0008-cdn-fronted-architecture.md) · [部署 §2.1](docs/DEPLOYMENT.md#21-前置多-cdn-时的关键注意事项) |
 
-> 存量具体机房内核版本、CDN 厂商列表与旧 WAF 迁移顺序按 [遗留与复杂部署适配指南](docs/LEGACY_ADAPTATION.md) 在各业务接入阶段逐项建档，不阻塞 `M0` 工程基座启动。
+> 当前工程状态（`0.5.0-dev`）：`M0 ~ v0.5` 核心模块（数据面代理、DSL/规则包签验、GCRA 限流与热点同步、归一化与语义检测、`hxwaf-migrate`/`hxwaf-replay`/`hxwafctl`、Go 控制面与 Lite DuckDB 观测管道）均已实现并验证；`v0.6 ~ v1.0`（XDP、HTTP/3、JA4、API 安全、AI/Wasm）按[路线图](docs/ROADMAP.md)分阶段推进。存量具体机房内核版本、CDN 厂商列表与旧 WAF 迁移顺序按[遗留与复杂部署适配指南](docs/LEGACY_ADAPTATION.md)逐项建档。

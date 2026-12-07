@@ -85,6 +85,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) routes() {
+	s.mux.HandleFunc("GET /{$}", s.handleRoot)
 	s.mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -115,6 +116,40 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/emergency/ban", s.withAuth(s.handleEmergencyBan))
 	s.mux.HandleFunc("POST /api/v1/emergency/unban", s.withAuth(s.handleEmergencyUnban))
 	s.mux.HandleFunc("GET /api/v1/audit", s.withAuth(s.handleListAudit))
+}
+
+func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
+	if strings.Contains(r.Header.Get("Accept"), "text/html") {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Length", strconv.Itoa(len(controlPlaneConsoleHTML)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(controlPlaneConsoleHTML))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"service":        "hxwaf-cp",
+		"version":        "0.5.0-dev",
+		"status":         "ok",
+		"public_key_hex": s.store.PublicKeyHex(),
+		"endpoints": []string{
+			"GET /livez",
+			"GET /api/v1/pubkey",
+			"GET /api/v1/dataplane/bundles/latest",
+			"GET /api/v1/dataplane/emergency",
+			"GET /api/v1/dataplane/emergency/delta?since=0",
+			"POST /api/v1/dataplane/counters/report",
+			"GET /api/v1/versions",
+			"POST /api/v1/drafts",
+			"GET /api/v1/counter-rules",
+			"POST /api/v1/counter-rules",
+			"GET /api/v1/rollouts/current",
+			"POST /api/v1/emergency/ban",
+			"POST /api/v1/emergency/unban",
+			"GET /api/v1/audit",
+		},
+	})
 }
 
 func (s *Server) withAuth(next func(http.ResponseWriter, *http.Request, cp.Actor)) http.HandlerFunc {

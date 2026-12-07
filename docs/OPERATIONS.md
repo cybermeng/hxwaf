@@ -1,6 +1,6 @@
 # HXWAF 运维手册（SRE & 安全运营）
 
-> 状态：草案 v0.4 ｜ 更新：2026-12-05
+> 状态：v0.5 对齐 ｜ 更新：2026-12-07
 > 关联文档：[技术架构](TECHNICAL_ARCHITECTURE.md) · [部署架构](DEPLOYMENT.md) · [遗留适配](LEGACY_ADAPTATION.md) · [验证与测试](TESTING_AND_VALIDATION.md)
 
 ---
@@ -22,22 +22,32 @@
 
 ## 2. 指标规范
 
-**核心指标（示例）**：
+**核心指标（与 `crates/hxwaf-telemetry/src/metrics.rs` 导出对齐）**：
 
 ```text
-hxwaf_requests_total{cell, tenant_tier, action}         # action: pass|block|challenge|shadow_hit
-hxwaf_phase_duration_seconds_bucket{phase}               # P0~P7 阶段耗时
-hxwaf_rule_hits_total{ruleset, rule_group}               # 不以 rule_id 为标签；规则级明细走事件流
-hxwaf_overload_level{cell}                               # 0~3
-hxwaf_runtime_profile{profile}                           # Full|VM|K8s|Legacy
-hxwaf_feature_degraded{feature, reason}                  # 降级/禁用的特性（XDP/Vectorscan/PQ 等）
-hxwaf_bundle_version{cell}  /  hxwaf_bundle_age_seconds
-hxwaf_bundle_reject_total{reason}
-hxwaf_ratelimit_keys{limiter}  /  hxwaf_ratelimit_evictions_total
-hxwaf_detector_panics_total{detector}  /  hxwaf_detector_disabled{detector}
-hxwaf_upstream_pool_reuse_ratio
-hxwaf_telemetry_dropped_total{stream}
-hxwaf_tls_handshakes_total{version, group}               # group 观察 PQ 混合密钥交换占比
+hxwaf_requests_total{action}                             # action: pass|block|error|fail_open
+hxwaf_phase_duration_seconds{phase}                      # p2_origin|p2_ratelimit|p2_policy|p2_semantic|p3_body|total
+hxwaf_origin_cloaking_blocked_total
+hxwaf_framing_rejected_total
+hxwaf_overload_level                                     # 0~3 (L0..L3 滞回级别)
+hxwaf_overload_degraded_skips_total
+hxwaf_runtime_profile{profile}                           # Full|Vm|K8s|Legacy
+hxwaf_fail_open_active                                   # 全局 Kill Switch 状态 (0|1)
+hxwaf_policy_version
+hxwaf_policy_reloads_total{result}                       # result: ok|rejected
+hxwaf_policy_blocks_total  /  hxwaf_policy_shadow_hits_total
+hxwaf_emergency_list_version  /  hxwaf_emergency_blocks_total  /  hxwaf_emergency_delta_syncs_total
+hxwaf_ratelimit_total{action}                            # action: block|shadow
+hxwaf_ratelimit_hotkey_blocks_total  /  hxwaf_ratelimit_tracked_keys
+hxwaf_semantic_blocks_total  /  hxwaf_semantic_shadow_hits_total
+hxwaf_semantic_body_truncated_total  /  hxwaf_semantic_detector_trips_total
+hxwaf_telemetry_dropped_total{stream="access_log"}
+
+# 以下按后续版本规划补齐：
+# hxwaf_rule_hits_total{ruleset, rule_group}
+# hxwaf_feature_degraded{feature, reason}
+# hxwaf_upstream_pool_reuse_ratio
+# hxwaf_tls_handshakes_total{version, group}
 ```
 
 **基数纪律**：严禁以 IP、URI、User-Agent、规则 ID、租户 ID（长尾）作为 Prometheus 标签；此类维度一律进入事件流由 ClickHouse 分析。
@@ -52,7 +62,7 @@ hxwaf_tls_handshakes_total{version, group}               # group 观察 PQ 混�
 | **L2 访问日志** | 请求元数据、耗时、状态码 | 1%~10% 动态采样；错误与慢请求 100% | 热 7 天 / 冷 ≥ 180 天 |
 | **L3 全量抓取** | 指定租户/路由的完整请求（脱敏） | 按需开启，强制 TTL ≤ 24h | ≤ 7 天 |
 
-所有日志在节点侧完成脱敏（Cookie、Authorization、Token、手机号、身份证号、银行卡号）。在未部署 Kafka/ClickHouse 的遗留或隔离机房，Vector 支持直写企业现有 Syslog、Elasticsearch、Splunk、Loki 或本地轮转文件。
+所有日志在节点侧完成脱敏（Cookie、Authorization、Token、手机号、身份证号、银行卡号）。除标准 `Vector -> Kafka + ClickHouse` 管道外，单机/边缘/私有化场景可使用内置轻量 **Lite 管道**（`Vector -> Hive 分区 Zstd JSONL/Parquet -> DuckDB`，见[可观测性部署方案](../deploy/observability/README.md)）；在未部署上述管道的遗留或隔离机房，Vector 支持直写企业现有 Syslog、Elasticsearch、Splunk、Loki 或本地轮转文件。
 
 ---
 
@@ -83,7 +93,7 @@ hxwaf_tls_handshakes_total{version, group}               # group 观察 PQ 混�
 | 规则组 / 单规则 | 禁用或切 Shadow | 控制面（走紧急名单通道，≤ 10s） |
 | 检测器级 | 禁用某检测器 | 控制面 / `hxwafctl` |
 
-**Break-Glass（控制面不可用时）**：经堡垒机批量执行 `hxwafctl killswitch --scope=<...>`，写入节点本地覆盖文件，优先级高于策略包；操作强制记录审计并在控制面恢复后自动对账。
+**Break-Glass（控制面不可用时）**：经堡垒机批量执行 `hxwafctl killswitch --admin <url> --enable`（关闭为 `--disable`）或 `hxwafctl emergency-ban --admin <url> --cidr <cidr>` 直接操作数据面 Admin API（非回环 Admin 需携带认证凭据）；按租户细粒度作用域将在后续版本补齐。
 
 ---
 
@@ -104,7 +114,7 @@ hxwaf_tls_handshakes_total{version, group}               # group 观察 PQ 混�
 | **遗留协议兼容故障** | 按 Request-ID 核对拦截原因为协议严格校验或字符集异常 → 对最小路由范围开启 `Legacy-Compat` / `BackendProfile` / GBK 解码并打标观测 |
 | **XDP 误封基础设施** | 立即校验并补齐 Never-Drop Allowlist（CDN/LB/SNAT 网段），必要时热卸载 XDP 退化为纯用户态防护 |
 
-每个 Runbook 在 `docs/runbooks/` 下独立成文（随 v0.1 起逐步补齐），并在 Game Day 中演练验证。
+每个 Runbook 将随业务生产接入在 `docs/runbooks/` 下逐步补齐成文，并在 Game Day 中演练验证。
 
 ---
 
@@ -149,13 +159,22 @@ flowchart LR
 
 ---
 
-## 11. 运维工具 `hxwafctl`（规划）
+## 11. 运维工具 `hxwafctl`（与 `tools/hxwafctl` 对齐）
 
 ```text
-hxwafctl status                       # 节点版本、策略包、过载级别、LKG 年龄
-hxwafctl explain --request-id <id>    # 还原某请求的规则命中与决策过程
-hxwafctl killswitch --scope tenant:<t> --mode shadow --ttl 30m
-hxwafctl bundle list|diff|rollback
-hxwafctl replay --bundle <v> --sample <dataset>   # 回放对比
-hxwafctl capture --tenant <t> --route <r> --ttl 1h # 开启 L3 抓取
+# 已实现（v0.5，通过 --admin 连接代理 Admin HTTP，默认 http://127.0.0.1:9090）
+hxwafctl status --admin <url>
+hxwafctl killswitch --admin <url> --enable|--disable
+hxwafctl drain --admin <url> --enable|--disable
+hxwafctl emergency-ban --admin <url> --cidr <cidr> --ttl <sec> --reason <str>
+hxwafctl emergency-clear --admin <url>
+hxwafctl policy-reload --admin <url>
+hxwafctl overload --admin <url> --cpu-pct <0..100>
+hxwafctl bundle keygen|sign|verify ...
+hxwafctl explain --log-file <path> --request-id <id>   # 或 --record-json <json>
+
+# 离线流量回放由独立工具提供：
+hxwaf-replay ...
+
+# 规划扩展：按租户 killswitch、bundle list/diff/rollback、capture L3 抓包
 ```

@@ -4,24 +4,41 @@ package hxwaf.v1;
 
 option go_package = "hxwaf/control-plane/gen/hxwaf/v1;hxwafv1";
 
+// Mirrors crates/hxwaf-bundle and control-plane/internal/bundle (v0.5 wire contract).
 message BundleManifest {
   uint64 version = 1;
   string content_sha256 = 2;
   uint32 schema_version = 3;
   string min_dataplane_version = 4;
-  bytes signature = 5;
-  int64 created_at_unix = 6;
+  string signature = 5;
 }
 
-message DynamicListDelta {
-  uint64 revision = 1;
-  repeated ListEntry upserts = 2;
-  repeated string deletes = 3;
+message SignedBundleEnvelope {
+  BundleManifest manifest = 1;
+  string payload_b64 = 2;
 }
 
-message ListEntry {
-  string key = 1;
-  string list_name = 2;
-  int64 expires_at_unix = 3;
+message EmergencyEntry {
+  string cidr = 1;
+  string action = 2;
+  optional int64 expires_at_ms = 3;
   string reason = 4;
+}
+
+message EmergencyList {
+  uint64 version = 1;
+  uint64 updated_at_ms = 2;
+  repeated EmergencyEntry entries = 3;
+  optional string signature = 4;
+}
+
+// Mirrors EmergencyListDelta / cp.EmergencyDelta returned by GET /api/v1/dataplane/emergency/delta.
+message EmergencyDelta {
+  uint64 version = 1;
+  uint64 base_version = 2;
+  uint64 updated_at_ms = 3;
+  bool snapshot_required = 4;
+  repeated EmergencyEntry upserts = 5;
+  repeated string deletes = 6;
+  optional EmergencyList snapshot = 7;
 }

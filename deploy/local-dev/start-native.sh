@@ -100,7 +100,7 @@ if [[ "${SMOKE_MODE}" == "true" ]]; then
 fi
 
 echo ""
-echo "HXWAF local v0.2 environment is READY!"
+echo "HXWAF local native environment is READY!"
 echo "  HTTP  Proxy : http://127.0.0.1:18088"
 echo "  HTTPS/H2    : https://127.0.0.1:18443"
 echo "  Admin/Ready : http://127.0.0.1:19090/readyz"
