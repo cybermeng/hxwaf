@@ -389,7 +389,7 @@ impl ProxyHttp for HxwafProxy {
                 ..
             } => {
                 ctx.policy_version = policy_version;
-                ctx.matched_rules = matched_rules;
+                ctx.matched_rules.extend(matched_rules);
                 ctx.action = "block";
                 ctx.reason = reason.clone();
                 send_early_response(session, 403, &ctx.request_id, json_mode, &reason).await?;
@@ -401,7 +401,7 @@ impl ProxyHttp for HxwafProxy {
                 shadow_hit,
             } => {
                 ctx.policy_version = policy_version;
-                ctx.matched_rules = matched_rules;
+                ctx.matched_rules.extend(matched_rules);
                 if shadow_hit {
                     ctx.action = "shadow_block";
                     ctx.reason = "shadow_matched".to_string();

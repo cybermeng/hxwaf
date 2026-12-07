@@ -408,7 +408,8 @@ mod tests {
                 id: "block-sqli".to_string(),
                 version: 1,
                 phase: PipelinePhase::P2RequestHeaders,
-                expr: r#"any(http.request.args.values[*] matches "(?i)union\s+select")"#.to_string(),
+                expr: r#"any(http.request.args.values[*] matches "(?i)union\s+select")"#
+                    .to_string(),
                 action: "block".to_string(),
                 score: 10,
                 paranoia: 1,

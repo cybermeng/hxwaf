@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hxwaf_dsl::EvalContext;
+use hxwaf_ratelimit::RateLimitDecision;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -197,6 +198,31 @@ fn find_header_ci<'a>(headers: &'a [(&'a str, &'a str)], name: &str) -> Option<&
         .map(|(_, v)| *v)
 }
 
+fn bearer_token_matches(headers: &[(&str, &str)], expected: &str) -> bool {
+    let Some(auth) = find_header_ci(headers, "authorization") else {
+        return false;
+    };
+    let trimmed = auth.trim();
+    let Some(token) = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+    else {
+        return false;
+    };
+    constant_time_eq_bytes(token.trim().as_bytes(), expected.as_bytes())
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 struct AdminResponse {
     status: u16,
     content_type: &'static str,
@@ -249,6 +275,50 @@ fn handle_mode_e_authz(
     let uri = find_header_ci(headers, "x-original-uri").unwrap_or(fallback_uri);
     let method = find_header_ci(headers, "x-original-method").unwrap_or("GET");
     let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let route_id = state
+        .config
+        .resolve_route(host, path)
+        .map(|r| r.id.as_str());
+
+    let mut shadow_ratelimit_rule: Option<String> = None;
+    match state.check_rate_limit(route_id, client_ip, path, headers) {
+        RateLimitDecision::Allowed => {}
+        RateLimitDecision::ShadowLimited { rule_id, .. } => {
+            shadow_ratelimit_rule = Some(format!("ratelimit:{rule_id}"));
+        }
+        RateLimitDecision::Blocked {
+            rule_id,
+            retry_after_secs,
+            from_hot_sync,
+        } => {
+            let reason = if from_hot_sync {
+                format!("ratelimit_hotkey_blocked:{rule_id}")
+            } else {
+                format!("ratelimit_blocked:{rule_id}")
+            };
+            let rl_tag = format!("ratelimit:{rule_id}");
+            let mut resp = AdminResponse::json(
+                429,
+                serde_json::json!({
+                    "decision": "block",
+                    "reason": reason,
+                    "matched_rules": [&rl_tag],
+                    "retry_after_secs": retry_after_secs,
+                    "request_id": req_id,
+                })
+                .to_string(),
+            );
+            resp.extra_headers
+                .push(("X-HXWAF-Decision".into(), "block".into()));
+            resp.extra_headers
+                .push(("X-HXWAF-Matched-Rules".into(), rl_tag));
+            resp.extra_headers
+                .push(("Retry-After".into(), retry_after_secs.to_string()));
+            resp.extra_headers
+                .push(("X-HXWAF-Request-ID".into(), req_id));
+            return resp;
+        }
+    }
 
     let eval_ctx = EvalContext {
         request_id: &req_id,
@@ -316,10 +386,19 @@ fn handle_mode_e_authz(
         }
         AdmissionDecision::Pass {
             policy_version,
-            matched_rules,
+            mut matched_rules,
             shadow_hit,
         } => {
-            let decision_str = if shadow_hit { "shadow_block" } else { "pass" };
+            if let Some(rl_rule) = shadow_ratelimit_rule {
+                matched_rules.push(rl_rule);
+            }
+            let decision_str = if shadow_hit {
+                "shadow_block"
+            } else if matched_rules.iter().any(|r| r.starts_with("ratelimit:")) {
+                "shadow_ratelimit"
+            } else {
+                "pass"
+            };
             let mut resp = AdminResponse::json(
                 200,
                 serde_json::json!({
@@ -354,6 +433,29 @@ async fn handle_admin_conn(mut stream: TcpStream, state: Arc<SharedState>) -> st
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+    if path.starts_with("/admin/") {
+        if let Some(expected_token) = state
+            .config
+            .admin_auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            let hdr_owned = parse_headers_owned(&req);
+            let hdr_refs: Vec<(&str, &str)> = hdr_owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            if !bearer_token_matches(&hdr_refs, expected_token) {
+                return write_admin_response(
+                    &mut stream,
+                    AdminResponse::json(401, r#"{"error":"unauthorized"}"#),
+                )
+                .await;
+            }
+        }
+    }
 
     let response = match (method, path) {
         ("GET", "/livez") => {
@@ -411,7 +513,7 @@ async fn handle_admin_conn(mut stream: TcpStream, state: Arc<SharedState>) -> st
                 .await;
             };
             let clamped = cpu_pct.min(100);
-            let level = state.update_overload_cpu(clamped);
+            let level = state.update_overload_cpu_manual(clamped);
             let health = state.health_state();
             let json = serde_json::json!({
                 "cpu_pct": clamped,
@@ -519,8 +621,10 @@ async fn write_admin_response(
     let reason = match response.status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        429 => "Too Many Requests",
         503 => "Service Unavailable",
         _ => "Error",
     };

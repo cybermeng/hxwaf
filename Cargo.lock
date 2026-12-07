@@ -951,6 +951,7 @@ name = "hxwaf-dsl"
 version = "0.3.0-dev"
 dependencies = [
  "hxwaf-core",
+ "hxwaf-normalize",
  "ipnet",
  "regex",
  "serde",
@@ -1011,6 +1012,7 @@ dependencies = [
  "hex",
  "hxwaf-config",
  "hxwaf-core",
+ "hxwaf-normalize",
  "serde",
  "serde_json",
  "thiserror",

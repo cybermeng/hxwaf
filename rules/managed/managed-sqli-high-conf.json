@@ -2,7 +2,7 @@
   "id": "managed-sqli-highconf-900104",
   "version": 1,
   "phase": "P2RequestHeaders",
-  "expr": "any(http.request.args.values[*] matches \"(?i)(union(\\\\+|\\\\s|%20)+(all(\\\\+|\\\\s|%20)+)?select|information_schema\\\\.|(sleep|benchmark)\\\\s*\\\\()\"))",
+  "expr": "any(http.request.args.values[*] matches \"(?i)(union(\\\\+|\\\\s|%20)+(all(\\\\+|\\\\s|%20)+)?select|information_schema\\\\.|(sleep|benchmark)\\\\s*\\\\()\")",
   "action": "block",
   "score": 10,
   "paranoia": 1,
@@ -14,7 +14,8 @@
   "tests": {
     "positive": [
       "id=1 union select 1,2,3",
-      "q=1 union all select table_name from information_schema.tables"
+      "q=1 union all select table_name from information_schema.tables",
+      "id=1%20%75nion%0aselect%201,2"
     ],
     "negative": [
       "q=union station ticket price",

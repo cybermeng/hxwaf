@@ -3,75 +3,30 @@
 //! Sharded GCRA rate limiter with bounded key space (resisting random-key floods),
 //! CDN-aware cluster quota splitting, Never-Drop allowlisting, and UDP hot-key fast-sync gossip.
 
-use std::collections::HashMap;
-use std::net::IpAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use boring::sha::sha256;
 use hxwaf_config::{normalize_ip, CidrMatcher};
+use hxwaf_normalize::bounded_percent_decode;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 
+pub use hxwaf_config::{
+    HotKeySyncConfigSection as HotKeySyncConfig, RateLimitDimensionConfig as RateLimitDimension,
+    RateLimitModeConfig as RateLimitMode, RateLimitRuleConfigEntry as RateLimitRuleConfig,
+};
+
 const SHARD_COUNT: usize = 64;
 const MAX_HOT_KEYS: usize = 8192;
 const HOT_SYNC_CHANNEL_CAP: usize = 2048;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RateLimitDimension {
-    ClientIp,
-    RouteTotal,
-    ClientIpPath,
-    Header(String),
-    Cookie(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum RateLimitMode {
-    Shadow,
-    #[default]
-    Enforce,
-}
-
-fn default_hot_block_ttl_ms() -> u64 {
-    3000
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RateLimitRuleConfig {
-    pub id: String,
-    #[serde(default)]
-    pub route_id: Option<String>,
-    #[serde(default)]
-    pub path_prefix: Option<String>,
-    pub dimension: RateLimitDimension,
-    pub requests_per_sec: u32,
-    pub burst: u32,
-    #[serde(default)]
-    pub mode: RateLimitMode,
-    #[serde(default)]
-    pub hot_key_sync: bool,
-    #[serde(default = "default_hot_block_ttl_ms")]
-    pub hot_block_ttl_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct HotKeySyncConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub bind_addr: Option<String>,
-    #[serde(default)]
-    pub peers: Vec<String>,
-    #[serde(default)]
-    pub shared_secret: Option<String>,
-    #[serde(default)]
-    pub node_id: String,
-}
+const EVICT_SAMPLE_SIZE: usize = 32;
+const MIN_HOT_SYNC_SECRET_LEN: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RateLimitDecision {
@@ -91,8 +46,16 @@ pub enum RateLimitDecision {
 pub enum RateLimitError {
     #[error("rate limit rule id must not be empty")]
     EmptyRuleId,
+    #[error("duplicate rate limit rule id '{0}'")]
+    DuplicateRuleId(String),
     #[error("rate limit '{0}' requests_per_sec and burst must both be > 0")]
     InvalidRate(String),
+    #[error("rate limit '{0}' cannot enable hot_key_sync on route_total dimension")]
+    HotKeySyncUnsupportedForRouteTotal(String),
+    #[error("hot_key_sync.node_id must not be empty when hot_key_sync is enabled")]
+    MissingNodeId,
+    #[error("hot_key_sync.shared_secret must be at least {MIN_HOT_SYNC_SECRET_LEN} bytes when hot_key_sync is enabled")]
+    WeakSharedSecret,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,7 +75,13 @@ impl HotKeyNotice {
         expires_at_ms: u64,
         secret: Option<&str>,
     ) -> Self {
-        let mac_hex = compute_hot_mac(secret, &node_id, &rule_id, &key, expires_at_ms);
+        let mac_hex = compute_hot_mac(
+            secret.unwrap_or(""),
+            &node_id,
+            &rule_id,
+            &key,
+            expires_at_ms,
+        );
         Self {
             node_id,
             rule_id,
@@ -123,8 +92,11 @@ impl HotKeyNotice {
     }
 
     pub fn verify(&self, secret: Option<&str>) -> bool {
+        let Some(sec) = secret.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
         let expected = compute_hot_mac(
-            secret,
+            sec,
             &self.node_id,
             &self.rule_id,
             &self.key,
@@ -134,16 +106,48 @@ impl HotKeyNotice {
     }
 }
 
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut k0 = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = sha256(key);
+        k0[..32].copy_from_slice(&hashed);
+    } else {
+        k0[..key.len()].copy_from_slice(key);
+    }
+
+    let mut i_pad = [0x36u8; BLOCK_SIZE];
+    let mut o_pad = [0x5cu8; BLOCK_SIZE];
+    for ((i_b, o_b), &k_b) in i_pad.iter_mut().zip(o_pad.iter_mut()).zip(k0.iter()) {
+        *i_b ^= k_b;
+        *o_b ^= k_b;
+    }
+
+    let mut inner_buf = Vec::with_capacity(BLOCK_SIZE + msg.len());
+    inner_buf.extend_from_slice(&i_pad);
+    inner_buf.extend_from_slice(msg);
+    let inner_hash = sha256(&inner_buf);
+
+    let mut outer_buf = Vec::with_capacity(BLOCK_SIZE + inner_hash.len());
+    outer_buf.extend_from_slice(&o_pad);
+    outer_buf.extend_from_slice(&inner_hash);
+    sha256(&outer_buf)
+}
+
 fn compute_hot_mac(
-    secret: Option<&str>,
+    secret: &str,
     node_id: &str,
     rule_id: &str,
     key: &str,
     expires_at_ms: u64,
 ) -> String {
-    let sec = secret.unwrap_or("");
-    let msg = format!("{sec}\n{node_id}\n{rule_id}\n{key}\n{expires_at_ms}");
-    hex::encode(sha256(msg.as_bytes()))
+    let mut msg = Vec::with_capacity(12 + node_id.len() + rule_id.len() + key.len() + 8);
+    for field in [node_id.as_bytes(), rule_id.as_bytes(), key.as_bytes()] {
+        msg.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        msg.extend_from_slice(field);
+    }
+    msg.extend_from_slice(&expires_at_ms.to_be_bytes());
+    hex::encode(hmac_sha256(secret.as_bytes(), &msg))
 }
 
 fn constant_time_eq_hex(a: &str, b: &str) -> bool {
@@ -173,6 +177,7 @@ pub struct ShardedGcraTable {
     shards: Vec<Mutex<ShardState>>,
     per_shard_cap: usize,
     max_keys: usize,
+    total_keys: AtomicUsize,
 }
 
 impl ShardedGcraTable {
@@ -187,6 +192,7 @@ impl ShardedGcraTable {
             shards,
             per_shard_cap,
             max_keys: actual_max_keys,
+            total_keys: AtomicUsize::new(0),
         }
     }
 
@@ -195,10 +201,7 @@ impl ShardedGcraTable {
     }
 
     pub fn tracked_keys(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).entries.len())
-            .sum()
+        self.total_keys.load(Ordering::Relaxed)
     }
 
     /// Evaluates one GCRA request at `now_ns`. Returns `Ok(())` if admitted, or `Err(retry_after_ms)`.
@@ -228,16 +231,34 @@ impl ShardedGcraTable {
         }
 
         if shard.entries.len() >= self.per_shard_cap {
-            shard.entries.retain(|_, v| v.tat_ns > now_ns);
+            let expired: Vec<String> = shard
+                .entries
+                .iter()
+                .take(EVICT_SAMPLE_SIZE)
+                .filter(|(_, v)| v.tat_ns <= now_ns)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut removed = 0usize;
+            for k in expired {
+                if shard.entries.remove(&k).is_some() {
+                    removed += 1;
+                }
+            }
             if shard.entries.len() >= self.per_shard_cap {
                 if let Some(oldest_key) = shard
                     .entries
                     .iter()
+                    .take(EVICT_SAMPLE_SIZE)
                     .min_by_key(|(_, v)| v.last_seen_ns)
                     .map(|(k, _)| k.clone())
                 {
-                    shard.entries.remove(&oldest_key);
+                    if shard.entries.remove(&oldest_key).is_some() {
+                        removed += 1;
+                    }
                 }
+            }
+            if removed > 0 {
+                self.total_keys.fetch_sub(removed, Ordering::Relaxed);
             }
         }
 
@@ -248,6 +269,7 @@ impl ShardedGcraTable {
                 last_seen_ns: now_ns,
             },
         );
+        self.total_keys.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -278,11 +300,21 @@ impl HotKeyBlockTable {
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.entries.len() >= self.max_entries {
-            guard.entries.retain(|_, exp| *exp > now_ms);
+            let expired: Vec<String> = guard
+                .entries
+                .iter()
+                .take(EVICT_SAMPLE_SIZE)
+                .filter(|(_, exp)| **exp <= now_ms)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in expired {
+                guard.entries.remove(&k);
+            }
             if guard.entries.len() >= self.max_entries {
                 if let Some(soonest) = guard
                     .entries
                     .iter()
+                    .take(EVICT_SAMPLE_SIZE)
                     .min_by_key(|(_, exp)| **exp)
                     .map(|(k, _)| k.clone())
                 {
@@ -312,6 +344,7 @@ impl HotKeyBlockTable {
 struct CompiledRule {
     cfg: RateLimitRuleConfig,
     effective_rps: u32,
+    effective_burst: u32,
 }
 
 /// Multi-dimensional rate limiting engine with cluster quota splitting & cross-node hot-key sync.
@@ -321,6 +354,7 @@ pub struct RateLimiterEngine {
     hot_blocks: HotKeyBlockTable,
     never_drop: CidrMatcher,
     sync_cfg: HotKeySyncConfig,
+    epoch: Instant,
     notice_tx: Mutex<Option<mpsc::Sender<HotKeyNotice>>>,
 }
 
@@ -332,22 +366,49 @@ impl RateLimiterEngine {
         never_drop: CidrMatcher,
         sync_cfg: HotKeySyncConfig,
     ) -> Result<Self, RateLimitError> {
+        if sync_cfg.enabled {
+            if sync_cfg.node_id.trim().is_empty() {
+                return Err(RateLimitError::MissingNodeId);
+            }
+            if !sync_cfg
+                .shared_secret
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| s.len() >= MIN_HOT_SYNC_SECRET_LEN)
+            {
+                return Err(RateLimitError::WeakSharedSecret);
+            }
+        }
+
         let mut compiled = Vec::with_capacity(rules.len());
+        let mut seen_ids = HashSet::with_capacity(rules.len());
         let nodes = cluster_nodes.max(1);
         for rule in rules {
             if rule.id.trim().is_empty() {
                 return Err(RateLimitError::EmptyRuleId);
             }
+            if !seen_ids.insert(rule.id.as_str()) {
+                return Err(RateLimitError::DuplicateRuleId(rule.id.clone()));
+            }
             if rule.requests_per_sec == 0 || rule.burst == 0 {
                 return Err(RateLimitError::InvalidRate(rule.id.clone()));
             }
-            let effective_rps = match rule.dimension {
-                RateLimitDimension::RouteTotal => (rule.requests_per_sec / nodes).max(1),
-                _ => rule.requests_per_sec,
+            if rule.hot_key_sync && matches!(rule.dimension, RateLimitDimension::RouteTotal) {
+                return Err(RateLimitError::HotKeySyncUnsupportedForRouteTotal(
+                    rule.id.clone(),
+                ));
+            }
+            let (effective_rps, effective_burst) = match rule.dimension {
+                RateLimitDimension::RouteTotal => (
+                    (rule.requests_per_sec / nodes).max(1),
+                    (rule.burst / nodes).max(1),
+                ),
+                _ => (rule.requests_per_sec, rule.burst),
             };
             compiled.push(CompiledRule {
                 cfg: rule.clone(),
                 effective_rps,
+                effective_burst,
             });
         }
 
@@ -357,6 +418,7 @@ impl RateLimiterEngine {
             hot_blocks: HotKeyBlockTable::new(MAX_HOT_KEYS),
             never_drop,
             sync_cfg,
+            epoch: Instant::now(),
             notice_tx: Mutex::new(None),
         })
     }
@@ -368,6 +430,7 @@ impl RateLimiterEngine {
             hot_blocks: HotKeyBlockTable::new(64),
             never_drop: CidrMatcher::default(),
             sync_cfg: HotKeySyncConfig::default(),
+            epoch: Instant::now(),
             notice_tx: Mutex::new(None),
         }
     }
@@ -384,22 +447,39 @@ impl RateLimiterEngine {
         self.table.max_keys()
     }
 
+    pub fn sync_config(&self) -> &HotKeySyncConfig {
+        &self.sync_cfg
+    }
+
     pub fn attach_sync_sender(&self, tx: mpsc::Sender<HotKeyNotice>) {
         let mut guard = self.notice_tx.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(tx);
     }
 
-    /// Processes a peer UDP hot-key notice after cryptographic MAC verification and self-loop filtering.
+    /// Processes a peer UDP hot-key notice after cryptographic HMAC verification, rule authorization,
+    /// TTL clamping, and self-loop filtering.
     pub fn apply_hot_key_notice(&self, notice: &HotKeyNotice, now_ms: u64) -> bool {
-        if notice.node_id == self.sync_cfg.node_id {
+        if notice.node_id.trim().is_empty() || notice.node_id == self.sync_cfg.node_id {
             return false;
         }
+        let Some(rule) = self.rules.iter().find(|r| {
+            r.cfg.id == notice.rule_id
+                && r.cfg.hot_key_sync
+                && r.cfg.mode == RateLimitMode::Enforce
+                && !matches!(r.cfg.dimension, RateLimitDimension::RouteTotal)
+        }) else {
+            return false;
+        };
         if !notice.verify(self.sync_cfg.shared_secret.as_deref()) {
             return false;
         }
+        if notice.expires_at_ms <= now_ms {
+            return false;
+        }
+        let max_expiry = now_ms.saturating_add(rule.cfg.hot_block_ttl_ms.max(500));
+        let clamped_expiry = notice.expires_at_ms.min(max_expiry);
         let composite = format!("{}:{}", notice.rule_id, notice.key);
-        self.hot_blocks
-            .insert(composite, notice.expires_at_ms, now_ms);
+        self.hot_blocks.insert(composite, clamped_expiry, now_ms);
         true
     }
 
@@ -410,11 +490,13 @@ impl RateLimiterEngine {
         path: &str,
         headers: &[(&str, &str)],
     ) -> RateLimitDecision {
-        let now_ns = now_nanos();
-        self.check_at(route_id, client_ip, path, headers, now_ns)
+        let gcra_now_ns = self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let wall_now_ms = now_millis();
+        self.check_at_clocks(route_id, client_ip, path, headers, gcra_now_ns, wall_now_ms)
     }
 
-    /// Deterministic testable rate-limit evaluation at explicit `now_ns`.
+    /// Deterministic testable rate-limit evaluation using explicit `now_ns` for both monotonic GCRA
+    /// and hot-key TTL clocks.
     pub fn check_at(
         &self,
         route_id: Option<&str>,
@@ -423,12 +505,31 @@ impl RateLimiterEngine {
         headers: &[(&str, &str)],
         now_ns: u64,
     ) -> RateLimitDecision {
+        self.check_at_clocks(
+            route_id,
+            client_ip,
+            path,
+            headers,
+            now_ns,
+            now_ns / 1_000_000,
+        )
+    }
+
+    fn check_at_clocks(
+        &self,
+        route_id: Option<&str>,
+        client_ip: IpAddr,
+        path: &str,
+        headers: &[(&str, &str)],
+        gcra_now_ns: u64,
+        wall_now_ms: u64,
+    ) -> RateLimitDecision {
         if self.rules.is_empty() {
             return RateLimitDecision::Allowed;
         }
-        let now_ms = now_ns / 1_000_000;
         let norm_ip = normalize_ip(client_ip);
         let is_never_drop = self.never_drop.contains(norm_ip);
+        let mut first_shadow: Option<(String, u64)> = None;
 
         for rule in &self.rules {
             if let Some(target_route) = rule.cfg.route_id.as_deref() {
@@ -464,7 +565,8 @@ impl RateLimiterEngine {
             };
 
             if rule.cfg.hot_key_sync && rule.cfg.mode == RateLimitMode::Enforce {
-                if let Some(retry_after_secs) = self.hot_blocks.is_blocked(&bucket_key, now_ms) {
+                if let Some(retry_after_secs) = self.hot_blocks.is_blocked(&bucket_key, wall_now_ms)
+                {
                     return RateLimitDecision::Blocked {
                         rule_id: rule.cfg.id.clone(),
                         retry_after_secs,
@@ -473,21 +575,20 @@ impl RateLimiterEngine {
                 }
             }
 
-            if let Err(retry_ms) =
-                self.table
-                    .check_and_record(&bucket_key, rule.effective_rps, rule.cfg.burst, now_ns)
-            {
+            if let Err(retry_ms) = self.table.check_and_record(
+                &bucket_key,
+                rule.effective_rps,
+                rule.effective_burst,
+                gcra_now_ns,
+            ) {
                 let retry_after_secs = retry_ms.div_ceil(1000).max(1);
                 match rule.cfg.mode {
                     RateLimitMode::Shadow => {
-                        return RateLimitDecision::ShadowLimited {
-                            rule_id: rule.cfg.id.clone(),
-                            retry_after_secs,
-                        };
+                        first_shadow.get_or_insert_with(|| (rule.cfg.id.clone(), retry_after_secs));
                     }
                     RateLimitMode::Enforce => {
                         if rule.cfg.hot_key_sync {
-                            self.emit_hot_notice(&rule.cfg, &bucket_key, now_ms);
+                            self.emit_hot_notice(&rule.cfg, &bucket_key, wall_now_ms);
                         }
                         return RateLimitDecision::Blocked {
                             rule_id: rule.cfg.id.clone(),
@@ -499,7 +600,13 @@ impl RateLimiterEngine {
             }
         }
 
-        RateLimitDecision::Allowed
+        match first_shadow {
+            Some((rule_id, retry_after_secs)) => RateLimitDecision::ShadowLimited {
+                rule_id,
+                retry_after_secs,
+            },
+            None => RateLimitDecision::Allowed,
+        }
     }
 
     fn emit_hot_notice(&self, rule: &RateLimitRuleConfig, composite_key: &str, now_ms: u64) {
@@ -546,6 +653,22 @@ pub async fn run_hotkey_sync_loop(
         }
     };
 
+    let mut resolved_peers: Vec<SocketAddr> = Vec::with_capacity(cfg.peers.len());
+    let mut allowed_peer_ips: HashSet<IpAddr> = HashSet::with_capacity(cfg.peers.len());
+    for peer in &cfg.peers {
+        match tokio::net::lookup_host(peer).await {
+            Ok(addrs) => {
+                for sa in addrs {
+                    allowed_peer_ips.insert(normalize_ip(sa.ip()));
+                    resolved_peers.push(sa);
+                }
+            }
+            Err(err) => {
+                eprintln!("hot-key sync peer lookup '{peer}' failed: {err}");
+            }
+        }
+    }
+
     let (tx, mut rx) = mpsc::channel::<HotKeyNotice>(HOT_SYNC_CHANNEL_CAP);
     engine.attach_sync_sender(tx);
 
@@ -562,19 +685,52 @@ pub async fn run_hotkey_sync_loop(
                     break;
                 };
                 if let Ok(payload) = serde_json::to_vec(&notice) {
-                    for peer in &cfg.peers {
-                        let _ = socket.send_to(&payload, peer).await;
+                    for peer_sa in &resolved_peers {
+                        let _ = socket.send_to(&payload, *peer_sa).await;
                     }
                 }
             }
             recv_res = socket.recv_from(&mut recv_buf) => {
-                if let Ok((n, _)) = recv_res {
+                if let Ok((n, src_addr)) = recv_res {
+                    if !allowed_peer_ips.contains(&normalize_ip(src_addr.ip())) {
+                        continue;
+                    }
                     if let Ok(notice) = serde_json::from_slice::<HotKeyNotice>(&recv_buf[..n]) {
                         let _ = engine.apply_hot_key_notice(&notice, now_millis());
                     }
                 }
             }
         }
+    }
+}
+
+fn hash_key_component(val: &str) -> String {
+    hex::encode(&sha256(val.as_bytes())[..16])
+}
+
+fn normalize_rate_limit_path(path: &str) -> String {
+    let decoded = bounded_percent_decode(path.as_bytes(), 1);
+    let raw = String::from_utf8_lossy(&decoded.bytes);
+    let mut collapsed = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+                prev_slash = true;
+            }
+        } else {
+            prev_slash = false;
+            collapsed.push(ch.to_ascii_lowercase());
+        }
+    }
+    if collapsed.len() > 1 && collapsed.ends_with('/') {
+        collapsed.pop();
+    }
+    if collapsed.is_empty() {
+        "/".to_string()
+    } else {
+        collapsed
     }
 }
 
@@ -591,14 +747,24 @@ fn build_bucket_key(
         RateLimitDimension::RouteTotal => {
             Some(format!("{rule_id}:route:{}", route_id.unwrap_or("global")))
         }
-        RateLimitDimension::ClientIpPath => Some(format!("{rule_id}:ipp:{client_ip}:{path}")),
+        RateLimitDimension::ClientIpPath => {
+            let norm_path = normalize_rate_limit_path(path);
+            Some(format!(
+                "{rule_id}:ipp:{client_ip}:{}",
+                hash_key_component(&norm_path)
+            ))
+        }
         RateLimitDimension::Header(hdr_name) => {
             let val = headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(hdr_name))
                 .map(|(_, v)| v.trim())
                 .filter(|v| !v.is_empty())?;
-            Some(format!("{rule_id}:hdr:{hdr_name}:{val}"))
+            Some(format!(
+                "{rule_id}:hdr:{}:{}",
+                hdr_name.to_ascii_lowercase(),
+                hash_key_component(val)
+            ))
         }
         RateLimitDimension::Cookie(cookie_name) => {
             let raw = headers
@@ -614,7 +780,10 @@ fn build_bucket_key(
                     }
                 }
             }
-            Some(format!("{rule_id}:ck:{cookie_name}:{}", found?))
+            Some(format!(
+                "{rule_id}:ck:{cookie_name}:{}",
+                hash_key_component(found?)
+            ))
         }
     }
 }
@@ -645,16 +814,12 @@ fn now_millis() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn now_nanos() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos().min(u64::MAX as u128) as u64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    const TEST_SECRET: &str = "cluster-hmac-secret-0123456789abcdef";
 
     fn sample_rule(id: &str, dim: RateLimitDimension, rps: u32, burst: u32) -> RateLimitRuleConfig {
         RateLimitRuleConfig {
@@ -668,6 +833,16 @@ mod tests {
             hot_key_sync: false,
             hot_block_ttl_ms: 3000,
         }
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_test_vector_1() {
+        let key = [0x0bu8; 20];
+        let mac = hmac_sha256(&key, b"Hi There");
+        assert_eq!(
+            hex::encode(mac),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
     }
 
     #[test]
@@ -737,21 +912,15 @@ mod tests {
 
     #[test]
     fn cluster_route_quota_splitting_and_never_drop_exemption() {
-        let never_drop =
-            CidrMatcher::compile(&["10.10.0.0/16".to_string()], "never_drop").unwrap();
+        let never_drop = CidrMatcher::compile(&["10.10.0.0/16".to_string()], "never_drop").unwrap();
         let rules = vec![
             sample_rule("ip-protect", RateLimitDimension::ClientIp, 1, 1),
-            sample_rule("route-cap", RateLimitDimension::RouteTotal, 100, 1),
+            sample_rule("route-cap", RateLimitDimension::RouteTotal, 100, 4),
         ];
-        // 4 cluster nodes -> 100 RPS route cap splits to 25 RPS per node.
-        let engine = RateLimiterEngine::compile(
-            &rules,
-            4,
-            256,
-            never_drop,
-            HotKeySyncConfig::default(),
-        )
-        .unwrap();
+        // 4 cluster nodes -> 100 RPS & burst=4 split to 25 RPS & burst=1 per node.
+        let engine =
+            RateLimiterEngine::compile(&rules, 4, 256, never_drop, HotKeySyncConfig::default())
+                .unwrap();
         let t0 = 1_700_000_000_000_000_000u64;
 
         // 10.10.1.5 is in Never-Drop -> exempt from ip-protect, only hits route-cap on 2nd request.
@@ -787,30 +956,26 @@ mod tests {
             enabled: true,
             bind_addr: None,
             peers: vec![],
-            shared_secret: Some("cluster-hmac-secret".to_string()),
+            shared_secret: Some(TEST_SECRET.to_string()),
+            shared_secret_env: None,
             node_id: "node-b".to_string(),
         };
-        let engine = RateLimiterEngine::compile(
-            &[rule],
-            1,
-            256,
-            CidrMatcher::default(),
-            sync_cfg,
-        )
-        .unwrap();
+        let engine =
+            RateLimiterEngine::compile(&[rule], 1, 256, CidrMatcher::default(), sync_cfg).unwrap();
 
         let now_ns = 1_700_000_000_000_000_000u64;
         let now_ms = now_ns / 1_000_000;
         let attacker = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
 
-        // Forged MAC from untrusted sender is rejected.
+        // Forged MAC or empty secret is rejected.
         let mut forged = HotKeyNotice::sign(
             "node-a".to_string(),
             "cdn-ip".to_string(),
             format!("ip:{attacker}"),
             now_ms + 3000,
-            Some("wrong-secret"),
+            Some("wrong-secret-wrong-secret-wrong-secret"),
         );
+        assert!(!forged.verify(None));
         assert!(!engine.apply_hot_key_notice(&forged, now_ms));
 
         // Self-loop notice from same node_id is ignored.
@@ -819,19 +984,29 @@ mod tests {
             "cdn-ip".to_string(),
             format!("ip:{attacker}"),
             now_ms + 3000,
-            Some("cluster-hmac-secret"),
+            Some(TEST_SECRET),
         );
         assert!(!engine.apply_hot_key_notice(&forged, now_ms));
 
-        // Valid notice from peer node-a immediately blocks attacker on node-b even before burst exhaustion!
-        let valid = HotKeyNotice::sign(
+        // Unknown rule_id is rejected even with valid MAC.
+        let unknown_rule = HotKeyNotice::sign(
+            "node-a".to_string(),
+            "other-rule".to_string(),
+            format!("ip:{attacker}"),
+            now_ms + 3000,
+            Some(TEST_SECRET),
+        );
+        assert!(!engine.apply_hot_key_notice(&unknown_rule, now_ms));
+
+        // Oversized expires_at_ms from peer is clamped down to hot_block_ttl_ms (3000ms = 3s).
+        let oversized_ttl = HotKeyNotice::sign(
             "node-a".to_string(),
             "cdn-ip".to_string(),
             format!("ip:{attacker}"),
-            now_ms + 3000,
-            Some("cluster-hmac-secret"),
+            now_ms + 3_600_000,
+            Some(TEST_SECRET),
         );
-        assert!(engine.apply_hot_key_notice(&valid, now_ms));
+        assert!(engine.apply_hot_key_notice(&oversized_ttl, now_ms));
 
         assert_eq!(
             engine.check_at(None, attacker, "/", &[], now_ns),
@@ -841,5 +1016,113 @@ mod tests {
                 from_hot_sync: true,
             }
         );
+    }
+
+    #[test]
+    fn shadow_rule_does_not_bypass_subsequent_enforce_rule() {
+        let mut shadow = sample_rule("shadow-rl", RateLimitDimension::ClientIp, 1, 1);
+        shadow.mode = RateLimitMode::Shadow;
+        let enforce = sample_rule("enforce-rl", RateLimitDimension::ClientIp, 1, 1);
+
+        let engine = RateLimiterEngine::compile(
+            &[shadow, enforce],
+            1,
+            256,
+            CidrMatcher::default(),
+            HotKeySyncConfig::default(),
+        )
+        .unwrap();
+
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44));
+        let t0 = 1_700_000_000_000_000_000u64;
+        assert_eq!(
+            engine.check_at(None, ip, "/", &[], t0),
+            RateLimitDecision::Allowed
+        );
+        assert!(matches!(
+            engine.check_at(None, ip, "/", &[], t0 + 1_000_000),
+            RateLimitDecision::Blocked { rule_id, .. } if rule_id == "enforce-rl"
+        ));
+    }
+
+    #[test]
+    fn rejects_route_total_hot_key_sync_and_weak_secret_and_empty_node_id() {
+        let mut route_rl = sample_rule("rt", RateLimitDimension::RouteTotal, 10, 2);
+        route_rl.hot_key_sync = true;
+        assert_eq!(
+            RateLimiterEngine::compile(
+                &[route_rl],
+                1,
+                256,
+                CidrMatcher::default(),
+                HotKeySyncConfig::default()
+            )
+            .err(),
+            Some(RateLimitError::HotKeySyncUnsupportedForRouteTotal(
+                "rt".to_string()
+            ))
+        );
+
+        let empty_node_cfg = HotKeySyncConfig {
+            enabled: true,
+            bind_addr: None,
+            peers: vec![],
+            shared_secret: Some(TEST_SECRET.to_string()),
+            shared_secret_env: None,
+            node_id: String::new(),
+        };
+        assert_eq!(
+            RateLimiterEngine::compile(&[], 1, 256, CidrMatcher::default(), empty_node_cfg).err(),
+            Some(RateLimitError::MissingNodeId)
+        );
+
+        let weak_secret_cfg = HotKeySyncConfig {
+            enabled: true,
+            bind_addr: None,
+            peers: vec![],
+            shared_secret: Some("short".to_string()),
+            shared_secret_env: None,
+            node_id: "node-a".to_string(),
+        };
+        assert_eq!(
+            RateLimiterEngine::compile(&[], 1, 256, CidrMatcher::default(), weak_secret_cfg).err(),
+            Some(RateLimitError::WeakSharedSecret)
+        );
+    }
+
+    #[test]
+    fn normalizes_client_ip_path_and_bounds_header_key_length() {
+        let engine = RateLimiterEngine::compile(
+            &[sample_rule("ipp", RateLimitDimension::ClientIpPath, 10, 1)],
+            1,
+            256,
+            CidrMatcher::default(),
+            HotKeySyncConfig::default(),
+        )
+        .unwrap();
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+        let t0 = 1_700_000_000_000_000_000u64;
+
+        assert_eq!(
+            engine.check_at(None, ip, "/API/Items/", &[], t0),
+            RateLimitDecision::Allowed
+        );
+        // Variant with uppercase, double slash, and %2f hits the same normalized bucket!
+        assert!(matches!(
+            engine.check_at(None, ip, "/api//items%2F", &[], t0 + 1_000_000),
+            RateLimitDecision::Blocked { rule_id, .. } if rule_id == "ipp"
+        ));
+
+        let big_val = "x".repeat(4096);
+        let key = build_bucket_key(
+            "hdr-rl",
+            &RateLimitDimension::Header("Authorization".to_string()),
+            ip,
+            None,
+            "/",
+            &[("Authorization", &big_val)],
+        )
+        .unwrap();
+        assert!(key.len() < 128);
     }
 }

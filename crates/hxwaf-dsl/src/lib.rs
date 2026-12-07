@@ -466,4 +466,61 @@ mod tests {
         };
         assert_eq!(validate_rule(&bad_id), Err(DslError::EmptyId));
     }
+
+    #[test]
+    fn not_expr_does_not_invert_budget_exhaustion_and_args_decode_percent_evasion() {
+        let not_allow = RuleSpec {
+            id: "allow-non-admin".to_string(),
+            version: 1,
+            phase: PipelinePhase::P2RequestHeaders,
+            expr: r#"!(http.path == "/admin")"#.to_string(),
+            action: "allow".to_string(),
+            score: 0,
+            paranoia: 1,
+            mode: RuleMode::Enforce,
+            owner: "sre".to_string(),
+            tests: RuleTestCases {
+                positive: vec![r#"{"uri":"/public"}"#.to_string()],
+                negative: vec![r#"{"uri":"/admin"}"#.to_string()],
+            },
+            canary_percent: 100,
+            priority: 10,
+            scope: RuleScope::default(),
+        };
+        let compiled_not = compile_rule(&not_allow).unwrap();
+        let mut exhausted = CooperativeBudget::new(1, Duration::from_secs(1), 1);
+        assert!(exhausted.consume());
+        let admin_ctx = EvalContext {
+            request_id: "r1",
+            client_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            peer_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
+            host: "example.com",
+            method: "GET",
+            uri: "/admin",
+            path: "/admin",
+            query: "",
+            headers: &[],
+        };
+        assert!(!compiled_not.eval(&admin_ctx, &mut exhausted));
+
+        let sqli_rule = compile_rule(&sample_rule(
+            r#"any(http.request.args.values[*] matches "(?i)union\s+select")"#,
+        ))
+        .unwrap();
+        for query in ["id=1%20%75nion%0aselect%201,2", "id=1+union+select+1,2"] {
+            let mut b = CooperativeBudget::new(100, Duration::from_secs(1), 16);
+            let ctx = EvalContext {
+                request_id: "r2",
+                client_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                peer_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
+                host: "example.com",
+                method: "GET",
+                uri: "/",
+                path: "/",
+                query,
+                headers: &[],
+            };
+            assert!(sqli_rule.eval(&ctx, &mut b), "expected match for {query}");
+        }
+    }
 }

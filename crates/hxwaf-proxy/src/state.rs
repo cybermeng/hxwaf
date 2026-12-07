@@ -10,17 +10,13 @@ use hxwaf_bundle::{
     CompiledEmergencyList, EmergencyList, SignedBundleEnvelope, CURRENT_SCHEMA_VERSION,
 };
 use hxwaf_config::{
-    CidrMatcher, HealthState, OriginCloakingEvaluator, ProxyConfig, RateLimitDimensionConfig,
-    RateLimitModeConfig, RouteConfig, TrustedHopTable,
+    CidrMatcher, HealthState, OriginCloakingEvaluator, ProxyConfig, RouteConfig, TrustedHopTable,
 };
 use hxwaf_core::{
     detect_runtime_profile, CooperativeBudget, OverloadController, OverloadLevel, RuntimeProfile,
 };
 use hxwaf_dsl::{CompiledPolicySet, EvalContext, PolicyOutcome};
-use hxwaf_ratelimit::{
-    HotKeySyncConfig, RateLimitDecision, RateLimitDimension, RateLimitMode, RateLimitRuleConfig,
-    RateLimiterEngine,
-};
+use hxwaf_ratelimit::{HotKeySyncConfig, RateLimitDecision, RateLimiterEngine};
 use hxwaf_telemetry::{AsyncAccessLogger, MetricsRegistry};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -77,6 +73,7 @@ pub struct SharedState {
     policy_write_lock: Mutex<()>,
     emergency_write_lock: Mutex<()>,
     overload_controller: Mutex<OverloadController>,
+    overload_manual_until_ms: AtomicU64,
     fail_open: AtomicBool,
     initialized: AtomicBool,
     lkg_loaded: AtomicBool,
@@ -100,44 +97,28 @@ impl SharedState {
         )
         .map_err(|e| e.to_string())?;
 
-        let rl_rules: Vec<RateLimitRuleConfig> = config
-            .rate_limits
-            .iter()
-            .map(|r| RateLimitRuleConfig {
-                id: r.id.clone(),
-                route_id: r.route_id.clone(),
-                path_prefix: r.path_prefix.clone(),
-                dimension: match &r.dimension {
-                    RateLimitDimensionConfig::ClientIp => RateLimitDimension::ClientIp,
-                    RateLimitDimensionConfig::RouteTotal => RateLimitDimension::RouteTotal,
-                    RateLimitDimensionConfig::ClientIpPath => RateLimitDimension::ClientIpPath,
-                    RateLimitDimensionConfig::Header(h) => RateLimitDimension::Header(h.clone()),
-                    RateLimitDimensionConfig::Cookie(c) => RateLimitDimension::Cookie(c.clone()),
-                },
-                requests_per_sec: r.requests_per_sec,
-                burst: r.burst,
-                mode: match r.mode {
-                    RateLimitModeConfig::Shadow => RateLimitMode::Shadow,
-                    RateLimitModeConfig::Enforce => RateLimitMode::Enforce,
-                },
-                hot_key_sync: r.hot_key_sync,
-                hot_block_ttl_ms: r.hot_block_ttl_ms,
-            })
-            .collect();
-        let sync_cfg = HotKeySyncConfig {
-            enabled: config.hot_key_sync.enabled,
-            bind_addr: config.hot_key_sync.bind_addr.clone(),
-            peers: config.hot_key_sync.peers.clone(),
-            shared_secret: config.hot_key_sync.shared_secret.clone(),
-            node_id: if config.hot_key_sync.node_id.is_empty() {
-                config.listen.clone()
-            } else {
-                config.hot_key_sync.node_id.clone()
-            },
-        };
+        let mut sync_cfg = config.hot_key_sync.clone();
+        if sync_cfg.shared_secret.is_none() {
+            if let Some(env_name) = sync_cfg
+                .shared_secret_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match std::env::var(env_name) {
+                    Ok(secret) => sync_cfg.shared_secret = Some(secret),
+                    Err(_) if sync_cfg.enabled => {
+                        return Err(format!(
+                            "hot_key_sync.shared_secret_env '{env_name}' is not set"
+                        ));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
         let rate_limiter = Arc::new(
             RateLimiterEngine::compile(
-                &rl_rules,
+                &config.rate_limits,
                 config.cluster_nodes,
                 config.rate_limit_max_keys,
                 never_drop.clone(),
@@ -250,6 +231,7 @@ impl SharedState {
             policy_write_lock: Mutex::new(()),
             emergency_write_lock: Mutex::new(()),
             overload_controller: Mutex::new(OverloadController::new()),
+            overload_manual_until_ms: AtomicU64::new(0),
             initialized: AtomicBool::new(true),
             lkg_loaded: AtomicBool::new(true),
             draining: AtomicBool::new(false),
@@ -259,17 +241,7 @@ impl SharedState {
     }
 
     pub fn hot_key_sync_config(&self) -> HotKeySyncConfig {
-        HotKeySyncConfig {
-            enabled: self.config.hot_key_sync.enabled,
-            bind_addr: self.config.hot_key_sync.bind_addr.clone(),
-            peers: self.config.hot_key_sync.peers.clone(),
-            shared_secret: self.config.hot_key_sync.shared_secret.clone(),
-            node_id: if self.config.hot_key_sync.node_id.is_empty() {
-                self.config.listen.clone()
-            } else {
-                self.config.hot_key_sync.node_id.clone()
-            },
-        }
+        self.rate_limiter.sync_config().clone()
     }
 
     /// Evaluates bounded GCRA multi-dimensional rate limits & hot-key sync blocks.
@@ -612,6 +584,17 @@ impl SharedState {
         let level = ctrl.update(cpu_pct);
         self.set_overload_level(level);
         level
+    }
+
+    /// Manual `/admin/overload` override; suppresses auto CPU polling for 60 seconds so operator tests stick.
+    pub fn update_overload_cpu_manual(&self, cpu_pct: u8) -> OverloadLevel {
+        self.overload_manual_until_ms
+            .store(now_millis().saturating_add(60_000), Ordering::Relaxed);
+        self.update_overload_cpu(cpu_pct)
+    }
+
+    pub fn is_overload_manual_pinned(&self) -> bool {
+        self.overload_manual_until_ms.load(Ordering::Relaxed) > now_millis()
     }
 
     pub fn health_state(&self) -> HealthState {

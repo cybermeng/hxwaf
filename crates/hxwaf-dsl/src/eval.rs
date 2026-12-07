@@ -3,6 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use hxwaf_core::{CooperativeBudget, OverloadLevel};
+use hxwaf_normalize::bounded_percent_decode;
 use ipnet::IpNet;
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
@@ -154,7 +155,7 @@ impl CompiledRule {
     }
 
     pub fn eval_expr(&self, ctx: &EvalContext<'_>, budget: &mut CooperativeBudget) -> bool {
-        eval_expr(&self.expr, ctx, budget)
+        eval_expr(&self.expr, ctx, budget).unwrap_or(false)
     }
 
     pub fn eval(&self, ctx: &EvalContext<'_>, budget: &mut CooperativeBudget) -> bool {
@@ -509,14 +510,26 @@ fn path_matches_prefix(path: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn eval_expr(expr: &Expr, ctx: &EvalContext<'_>, budget: &mut CooperativeBudget) -> bool {
+fn eval_expr(expr: &Expr, ctx: &EvalContext<'_>, budget: &mut CooperativeBudget) -> Option<bool> {
     if !budget.consume() {
-        return false;
+        return None;
     }
     match expr {
-        Expr::Or(lhs, rhs) => eval_expr(lhs, ctx, budget) || eval_expr(rhs, ctx, budget),
-        Expr::And(lhs, rhs) => eval_expr(lhs, ctx, budget) && eval_expr(rhs, ctx, budget),
-        Expr::Not(inner) => !eval_expr(inner, ctx, budget),
+        Expr::Or(lhs, rhs) => {
+            if eval_expr(lhs, ctx, budget)? {
+                Some(true)
+            } else {
+                eval_expr(rhs, ctx, budget)
+            }
+        }
+        Expr::And(lhs, rhs) => {
+            if !eval_expr(lhs, ctx, budget)? {
+                Some(false)
+            } else {
+                eval_expr(rhs, ctx, budget)
+            }
+        }
+        Expr::Not(inner) => Some(!eval_expr(inner, ctx, budget)?),
         Expr::IpIn {
             field,
             cidrs,
@@ -527,13 +540,9 @@ fn eval_expr(expr: &Expr, ctx: &EvalContext<'_>, budget: &mut CooperativeBudget)
                 IpField::PeerIp => unmap_ip(ctx.peer_ip),
             };
             let hit = cidrs.iter().any(|net| net.contains(&ip));
-            if *negated {
-                !hit
-            } else {
-                hit
-            }
+            Some(if *negated { !hit } else { hit })
         }
-        Expr::StrPred { field, op } => match field {
+        Expr::StrPred { field, op } => Some(match field {
             StrField::Host => eval_str_op(&normalize_host(ctx.host), op, true),
             StrField::Uri => eval_str_op(ctx.uri, op, false),
             StrField::Path => eval_str_op(ctx.path, op, false),
@@ -541,21 +550,29 @@ fn eval_expr(expr: &Expr, ctx: &EvalContext<'_>, budget: &mut CooperativeBudget)
             StrField::Method => eval_str_op(ctx.method, op, true),
             StrField::UserAgent => eval_header_field(ctx.headers, "user-agent", op),
             StrField::Header(target) => eval_header_field(ctx.headers, target, op),
-        },
+        }),
         Expr::AnyArg { op } => {
             for pair in ctx.query.split('&') {
                 if !budget.consume() {
-                    return false;
+                    return None;
                 }
                 if pair.is_empty() {
                     continue;
                 }
                 let val = pair.split_once('=').map_or(pair, |(_, v)| v);
                 if eval_arg_op(val, op) {
-                    return true;
+                    return Some(true);
+                }
+                if val.contains('%') || val.contains('+') {
+                    let plus_decoded = val.replace('+', " ");
+                    let decoded = bounded_percent_decode(plus_decoded.as_bytes(), 2);
+                    let decoded_str = String::from_utf8_lossy(&decoded.bytes);
+                    if eval_arg_op(&decoded_str, op) {
+                        return Some(true);
+                    }
                 }
             }
-            false
+            Some(false)
         }
     }
 }

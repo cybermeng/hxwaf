@@ -145,8 +145,15 @@ fn send_admin_http(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
+    let auth_header = std::env::var("HXWAF_ADMIN_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+
     let req = format!(
-        "{method} {path_and_query} HTTP/1.1\r\nHost: {stripped}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "{method} {path_and_query} HTTP/1.1\r\nHost: {stripped}\r\n{auth_header}Content-Length: 0\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(req.as_bytes())

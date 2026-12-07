@@ -223,6 +223,7 @@ mod tests {
         let cfg = ProxyConfig {
             listen: "127.0.0.1:8080".to_string(),
             admin_listen: "127.0.0.1:9090".to_string(),
+            admin_auth_token: None,
             tls: None,
             max_header_bytes: 65536,
             access_log_capacity: 1024,
@@ -356,5 +357,124 @@ mod tests {
         assert_eq!(sni_hostname("API.Example.COM.:443"), "api.example.com");
         assert_eq!(sni_hostname("[2001:db8::1]:8443"), "");
         assert_eq!(sni_hostname("127.0.0.1:8080"), "");
+    }
+
+    #[test]
+    fn validates_v03_ratelimit_hotkey_sync_and_non_loopback_admin_auth() {
+        let base_route = RouteConfig {
+            id: "api".to_string(),
+            host: "api.example.com".to_string(),
+            path_prefix: "/".to_string(),
+            require_cdn_origin: false,
+            compat_profile: CompatProfile::Balanced,
+            backend_profile: BackendProfile::NginxGo,
+            sticky_cookie: None,
+            upstreams: vec![UpstreamConfig {
+                addr: "127.0.0.1:9001".to_string(),
+                tls: false,
+                sni: None,
+                connect_timeout_ms: 1000,
+                read_timeout_ms: 5000,
+                idle_timeout_ms: 30000,
+            }],
+        };
+        let base_cfg = ProxyConfig {
+            listen: "127.0.0.1:8080".to_string(),
+            admin_listen: "127.0.0.1:9090".to_string(),
+            admin_auth_token: None,
+            tls: None,
+            max_header_bytes: 65536,
+            access_log_capacity: 1024,
+            access_log_path: None,
+            global_fail_open: false,
+            origin_cloaking: OriginCloakingConfig::default(),
+            trusted_hops: vec![],
+            policy: PolicySyncConfig::default(),
+            cluster_nodes: 2,
+            rate_limit_max_keys: 4096,
+            rate_limits: vec![],
+            hot_key_sync: HotKeySyncConfigSection::default(),
+            overload_auto_enabled: true,
+            routes: vec![base_route],
+        };
+
+        // Non-loopback admin_listen requires admin_auth_token (>= 16 chars).
+        let mut non_loopback_admin = base_cfg.clone();
+        non_loopback_admin.admin_listen = "0.0.0.0:9090".to_string();
+        assert!(non_loopback_admin.validate().is_err());
+        non_loopback_admin.admin_auth_token = Some("short".to_string());
+        assert!(non_loopback_admin.validate().is_err());
+        non_loopback_admin.admin_auth_token = Some("0123456789abcdef".to_string());
+        assert!(non_loopback_admin.validate().is_ok());
+
+        // hot_key_sync validation: node_id, bind_addr, secret (>=32 or env), valid peers.
+        let mut sync_cfg = base_cfg.clone();
+        sync_cfg.hot_key_sync = HotKeySyncConfigSection {
+            enabled: true,
+            bind_addr: Some("127.0.0.1:19100".to_string()),
+            peers: vec!["127.0.0.1:19101".to_string()],
+            shared_secret: Some("too-short".to_string()),
+            shared_secret_env: None,
+            node_id: "node-1".to_string(),
+        };
+        assert!(sync_cfg.validate().is_err());
+
+        sync_cfg.hot_key_sync.node_id = String::new();
+        sync_cfg.hot_key_sync.shared_secret = Some("0123456789abcdef0123456789abcdef".to_string());
+        assert!(sync_cfg.validate().is_err());
+
+        sync_cfg.hot_key_sync.node_id = "node-1".to_string();
+        sync_cfg.hot_key_sync.bind_addr = None;
+        assert!(sync_cfg.validate().is_err());
+
+        sync_cfg.hot_key_sync.bind_addr = Some("127.0.0.1:19100".to_string());
+        sync_cfg.hot_key_sync.peers = vec!["invalid-peer".to_string()];
+        assert!(sync_cfg.validate().is_err());
+
+        sync_cfg.hot_key_sync.peers = vec!["127.0.0.1:19101".to_string()];
+        assert!(sync_cfg.validate().is_ok());
+
+        sync_cfg.hot_key_sync.shared_secret = None;
+        sync_cfg.hot_key_sync.shared_secret_env = Some("HXWAF_HOTKEY_SECRET".to_string());
+        assert!(sync_cfg.validate().is_ok());
+
+        // Rate limit validation checks.
+        let sample_rl = RateLimitRuleConfigEntry {
+            id: "rl-1".to_string(),
+            route_id: Some("api".to_string()),
+            path_prefix: Some("/v1".to_string()),
+            dimension: RateLimitDimensionConfig::ClientIp,
+            requests_per_sec: 10,
+            burst: 5,
+            mode: RateLimitModeConfig::Enforce,
+            hot_key_sync: false,
+            hot_block_ttl_ms: 3000,
+        };
+
+        let mut rt_sync = base_cfg.clone();
+        rt_sync.rate_limits = vec![RateLimitRuleConfigEntry {
+            dimension: RateLimitDimensionConfig::RouteTotal,
+            hot_key_sync: true,
+            ..sample_rl.clone()
+        }];
+        assert!(rt_sync.validate().is_err());
+
+        let mut dup_rl = base_cfg.clone();
+        dup_rl.rate_limits = vec![sample_rl.clone(), sample_rl.clone()];
+        assert!(dup_rl.validate().is_err());
+
+        let mut bad_route_rl = base_cfg.clone();
+        bad_route_rl.rate_limits = vec![RateLimitRuleConfigEntry {
+            route_id: Some("non-existent".to_string()),
+            ..sample_rl.clone()
+        }];
+        assert!(bad_route_rl.validate().is_err());
+
+        let mut bad_prefix_rl = base_cfg;
+        bad_prefix_rl.rate_limits = vec![RateLimitRuleConfigEntry {
+            path_prefix: Some("api/no-leading-slash".to_string()),
+            ..sample_rl
+        }];
+        assert!(bad_prefix_rl.validate().is_err());
     }
 }

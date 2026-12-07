@@ -1,6 +1,7 @@
 //! v0.1 proxy configuration model, `Host + Path Prefix` routing, and atomic LKG persistence.
 
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -136,6 +137,8 @@ pub struct HotKeySyncConfigSection {
     #[serde(default)]
     pub shared_secret: Option<String>,
     #[serde(default)]
+    pub shared_secret_env: Option<String>,
+    #[serde(default)]
     pub node_id: String,
 }
 
@@ -143,6 +146,8 @@ pub struct HotKeySyncConfigSection {
 pub struct ProxyConfig {
     pub listen: String,
     pub admin_listen: String,
+    #[serde(default)]
+    pub admin_auth_token: Option<String>,
     #[serde(default)]
     pub tls: Option<TlsListenConfig>,
     #[serde(default = "default_max_header_bytes")]
@@ -331,11 +336,23 @@ impl ProxyConfig {
                 self.listen
             )));
         }
-        if self.admin_listen.parse::<SocketAddr>().is_err() {
-            return Err(ConfigLoadError::Validation(format!(
+        let admin_sa = self.admin_listen.parse::<SocketAddr>().map_err(|_| {
+            ConfigLoadError::Validation(format!(
                 "admin_listen '{}' must be a valid IP:port socket address",
                 self.admin_listen
-            )));
+            ))
+        })?;
+        if !admin_sa.ip().is_loopback()
+            && self
+                .admin_auth_token
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|t| t.len() < 16)
+        {
+            return Err(ConfigLoadError::Validation(
+                "admin_auth_token (>= 16 chars) is required when admin_listen is non-loopback"
+                    .to_string(),
+            ));
         }
         if let Some(tls) = &self.tls {
             if tls.listen.parse::<SocketAddr>().is_err() {
@@ -403,17 +420,103 @@ impl ProxyConfig {
                 "rate_limit_max_keys must be >= 64".to_string(),
             ));
         }
+        if self.hot_key_sync.enabled {
+            if self.hot_key_sync.node_id.trim().is_empty() {
+                return Err(ConfigLoadError::Validation(
+                    "hot_key_sync.node_id must not be empty when hot_key_sync.enabled is true"
+                        .to_string(),
+                ));
+            }
+            if !self
+                .hot_key_sync
+                .bind_addr
+                .as_deref()
+                .is_some_and(|a| a.trim().parse::<SocketAddr>().is_ok())
+            {
+                return Err(ConfigLoadError::Validation(
+                    "hot_key_sync.bind_addr must be a valid IP:port socket address when hot_key_sync.enabled is true"
+                        .to_string(),
+                ));
+            }
+            let has_inline_secret = self
+                .hot_key_sync
+                .shared_secret
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| s.len() >= 32);
+            let has_env_secret = self
+                .hot_key_sync
+                .shared_secret_env
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty());
+            if !has_inline_secret && !has_env_secret {
+                return Err(ConfigLoadError::Validation(
+                    "hot_key_sync.shared_secret (>= 32 bytes) or shared_secret_env is required when hot_key_sync.enabled is true"
+                        .to_string(),
+                ));
+            }
+            for peer in &self.hot_key_sync.peers {
+                validate_host_port(peer).map_err(|reason| {
+                    ConfigLoadError::Validation(format!("hot_key_sync.peers invalid: {reason}"))
+                })?;
+            }
+        }
+        let mut seen_rl_ids = HashSet::new();
         for rl in &self.rate_limits {
             if rl.id.trim().is_empty() {
                 return Err(ConfigLoadError::Validation(
                     "rate_limits rule id must not be empty".to_string(),
                 ));
             }
+            if !seen_rl_ids.insert(rl.id.as_str()) {
+                return Err(ConfigLoadError::Validation(format!(
+                    "duplicate rate_limits rule id '{}'",
+                    rl.id
+                )));
+            }
             if rl.requests_per_sec == 0 || rl.burst == 0 {
                 return Err(ConfigLoadError::Validation(format!(
                     "rate limit '{}' requests_per_sec and burst must be > 0",
                     rl.id
                 )));
+            }
+            if rl.hot_key_sync && matches!(rl.dimension, RateLimitDimensionConfig::RouteTotal) {
+                return Err(ConfigLoadError::Validation(format!(
+                    "rate limit '{}' cannot enable hot_key_sync on route_total dimension",
+                    rl.id
+                )));
+            }
+            match &rl.dimension {
+                RateLimitDimensionConfig::Header(h) if h.trim().is_empty() => {
+                    return Err(ConfigLoadError::Validation(format!(
+                        "rate limit '{}' header name must not be empty",
+                        rl.id
+                    )));
+                }
+                RateLimitDimensionConfig::Cookie(c) if c.trim().is_empty() => {
+                    return Err(ConfigLoadError::Validation(format!(
+                        "rate limit '{}' cookie name must not be empty",
+                        rl.id
+                    )));
+                }
+                _ => {}
+            }
+            if let Some(prefix) = &rl.path_prefix {
+                if !prefix.starts_with('/') {
+                    return Err(ConfigLoadError::Validation(format!(
+                        "rate limit '{}' path_prefix must start with '/'",
+                        rl.id
+                    )));
+                }
+            }
+            if let Some(rid) = &rl.route_id {
+                if !self.routes.iter().any(|r| r.id == *rid) {
+                    return Err(ConfigLoadError::Validation(format!(
+                        "rate limit '{}' references unknown route_id '{}'",
+                        rl.id, rid
+                    )));
+                }
             }
         }
 
@@ -482,6 +585,20 @@ fn persist_lkg_atomically(lkg_path: &Path, cfg: &ProxyConfig) -> std::io::Result
     let serialized = serde_json::to_vec_pretty(cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let tmp = lkg_path.with_extension(format!("lkg.{}.tmp", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        f.write_all(&serialized)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
     {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(&serialized)?;

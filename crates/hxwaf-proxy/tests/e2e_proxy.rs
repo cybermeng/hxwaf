@@ -182,6 +182,7 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
     let cfg = ProxyConfig {
         listen: proxy_addr.clone(),
         admin_listen: admin_addr.clone(),
+        admin_auth_token: None,
         tls: None,
         max_header_bytes: 65536,
         access_log_capacity: 1024,
@@ -233,7 +234,7 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
             hot_block_ttl_ms: 3000,
         }],
         hot_key_sync: HotKeySyncConfigSection::default(),
-        overload_auto_enabled: true,
+        overload_auto_enabled: false,
         routes: vec![
             RouteConfig {
                 id: "open-strict".to_string(),
@@ -446,6 +447,7 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
     assert!(metrics_text.contains("hxwaf_origin_cloaking_blocked_total 1"));
     assert!(metrics_text.contains("hxwaf_framing_rejected_total 1"));
     assert!(metrics_text.contains("hxwaf_overload_level 3"));
+    state.set_overload_level(OverloadLevel::L0Normal);
 
     // 7. Live Fail-Open Kill Switch allows previously blocked Origin Cloaking request to pass with 200.
     let (status, _, fo_body) = send_http_request(

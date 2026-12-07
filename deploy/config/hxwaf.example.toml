@@ -2,6 +2,8 @@
 
 listen = "0.0.0.0:8080"
 admin_listen = "127.0.0.1:9090"
+# Required (>= 16 chars) when admin_listen is non-loopback:
+# admin_auth_token = "change-me-strong-admin-token-16chars"
 max_header_bytes = 65536
 access_log_capacity = 16384
 global_fail_open = false
@@ -53,7 +55,7 @@ hot_block_ttl_ms = 3000
 # enabled = true
 # bind_addr = "0.0.0.0:19100"
 # peers = ["10.0.1.12:19100"]
-# shared_secret = "change-me-cluster-secret"
+# shared_secret_env = "HXWAF_HOTKEY_SECRET" # >= 32 bytes required when enabled (or shared_secret)
 # node_id = "edge-node-01"
 
 [[trusted_hops]]

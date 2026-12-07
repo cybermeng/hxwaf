@@ -9,6 +9,7 @@ boring.workspace = true
 hex.workspace = true
 hxwaf-config = { path = "../hxwaf-config" }
 hxwaf-core = { path = "../hxwaf-core" }
+hxwaf-normalize = { path = "../hxwaf-normalize" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
