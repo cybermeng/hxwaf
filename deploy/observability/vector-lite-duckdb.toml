@@ -1,0 +1,136 @@
+# HXWAF v0.5 Lite Observability Pipeline (Access JSONL -> Hive-partitioned Zstd JSONL -> DuckDB)
+# Zero Kafka / Zero ClickHouse footprint for single-node, edge, or private-cloud deployments.
+# Enforces bounded disk buffers and `drop_newest` backpressure (Chaos C-04).
+
+data_dir = "${HXWAF_VECTOR_DATA_DIR:-/var/lib/vector-hxwaf-lite}"
+
+[sources.hxwaf_access_log]
+type = "file"
+include = ["${HXWAF_ACCESS_LOG_PATH:-/var/log/hxwaf/hxwaf-access.log}"]
+read_from = "end"
+
+[transforms.parse_access_json]
+type = "remap"
+inputs = ["hxwaf_access_log"]
+drop_on_error = true
+source = '''
+parsed = parse_json!(.message)
+if !is_object(parsed) {
+  abort
+}
+. = parsed
+
+ts_val, ts_err = to_int(.ts_ms)
+ev_time = now()
+if ts_err == null && ts_val > 0 {
+  ev_time = from_unix_timestamp(ts_val, unit: "milliseconds") ?? now()
+}
+._dt = format_timestamp!(ev_time, format: "%Y-%m-%d")
+._hr = format_timestamp!(ev_time, format: "%H")
+'''
+
+[transforms.filter_security_events]
+type = "filter"
+inputs = ["parse_access_json"]
+condition = '(to_string(.action) ?? "") == "block" || starts_with(to_string(.action) ?? "", "shadow")'
+
+[transforms.to_ocsf_finding]
+type = "remap"
+inputs = ["filter_security_events"]
+source = '''
+action = to_string(.action) ?? ""
+reason = to_string(.reason) ?? ""
+req_id = to_string(.request_id) ?? ""
+client_ip = to_string(.client_ip) ?? ""
+method = to_string(.method) ?? ""
+host = to_string(.host) ?? ""
+path = to_string(.path) ?? ""
+dt = ._dt
+hr = ._hr
+
+. = {
+  "class_uid": 2004,
+  "class_name": "Detection Finding",
+  "category_uid": 2,
+  "category_name": "Findings",
+  "activity_id": 1,
+  "type_uid": 200401,
+  "time": .ts_ms ?? 0,
+  "severity_id": if action == "block" { 4 } else { 2 },
+  "disposition_id": if action == "block" { 2 } else { 1 },
+  "metadata": {
+    "product": {
+      "name": "HXWAF",
+      "vendor_name": "HXWAF"
+    },
+    "correlation_uid": req_id
+  },
+  "src_endpoint": { "ip": client_ip },
+  "http_request": {
+    "http_method": method,
+    "url": {
+      "hostname": host,
+      "path": path
+    }
+  },
+  "finding_info": {
+    "uid": req_id,
+    "title": join!([action, reason], ":"),
+    "analytic": {
+      "name": "hxwaf-pipeline",
+      "type_id": 1
+    }
+  },
+  "unmapped": {
+    "action": action,
+    "reason": reason,
+    "matched_rules": .matched_rules ?? [],
+    "policy_version": .policy_version ?? 0
+  },
+  "_dt": dt,
+  "_hr": hr
+}
+'''
+
+[sinks.file_access_jsonl_zst]
+type = "file"
+inputs = ["parse_access_json"]
+path = "${HXWAF_OBS_DATA_DIR:-/var/lib/hxwaf/observability}/access/dt={{ _dt }}/hr={{ _hr }}/access.jsonl.zst"
+compression = "zstd"
+idle_timeout_secs = 30
+encoding.codec = "json"
+encoding.except_fields = ["_dt", "_hr"]
+buffer.type = "disk"
+buffer.max_size = 268435456
+buffer.when_full = "drop_newest"
+
+[sinks.file_security_ocsf_zst]
+type = "file"
+inputs = ["to_ocsf_finding"]
+path = "${HXWAF_OBS_DATA_DIR:-/var/lib/hxwaf/observability}/security_ocsf/dt={{ _dt }}/hr={{ _hr }}/ocsf.jsonl.zst"
+compression = "zstd"
+idle_timeout_secs = 30
+encoding.codec = "json"
+encoding.except_fields = ["_dt", "_hr"]
+buffer.type = "disk"
+buffer.max_size = 268435456
+buffer.when_full = "drop_newest"
+
+# Optional real-time Lite alerting without Kafka (uncomment if needed):
+# [sinks.alert_webhook]
+# type = "http"
+# inputs = ["to_ocsf_finding"]
+# uri = "${HXWAF_ALERT_WEBHOOK_URL:-http://127.0.0.1:9095/alerts}"
+# encoding.codec = "json"
+# encoding.except_fields = ["_dt", "_hr"]
+# buffer.type = "memory"
+# buffer.max_events = 1024
+# buffer.when_full = "drop_newest"
+#
+# [sinks.syslog_siem]
+# type = "socket"
+# inputs = ["to_ocsf_finding"]
+# address = "${HXWAF_SYSLOG_ADDR:-127.0.0.1:5140}"
+# mode = "tcp"
+# encoding.codec = "json"
+# encoding.except_fields = ["_dt", "_hr"]

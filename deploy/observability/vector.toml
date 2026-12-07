@@ -12,13 +12,13 @@ read_from = "end"
 [transforms.parse_access_json]
 type = "remap"
 inputs = ["hxwaf_access_log"]
+drop_on_error = true
 source = '''
-parsed, err = parse_json(.message)
-if err == null && is_object(parsed) {
-  . = parsed
-} else {
-  . = {}
+parsed = parse_json!(.message)
+if !is_object(parsed) {
+  abort
 }
+. = parsed
 '''
 
 [transforms.filter_security_events]
