@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use hxwaf_bundle::{generate_ed25519_keypair, sign_bundle, PolicyPayload};
 use hxwaf_config::{
-    HotKeySyncConfigSection, OriginCloakingConfig, PolicySyncConfig, ProxyConfig,
-    RateLimitDimensionConfig, RateLimitModeConfig, RateLimitRuleConfigEntry, RouteConfig,
-    SemanticConfigSection, SemanticExemptionConfig, SemanticModeConfig, TrustedHopProfile,
-    UpstreamConfig,
+    CounterSyncConfigSection, HotKeySyncConfigSection, OriginCloakingConfig, PolicySyncConfig,
+    ProxyConfig, RateLimitDimensionConfig, RateLimitModeConfig, RateLimitRuleConfigEntry,
+    RouteConfig, SemanticConfigSection, SemanticExemptionConfig, SemanticModeConfig,
+    TrustedHopProfile, UpstreamConfig,
 };
 use hxwaf_core::{BackendProfile, CompatProfile, FailurePolicy, OverloadLevel, PipelinePhase};
 use hxwaf_dsl::{RuleMode, RuleScope, RuleSpec, RuleTestCases};
@@ -336,6 +336,7 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
             hot_block_ttl_ms: 3000,
         }],
         hot_key_sync: HotKeySyncConfigSection::default(),
+        counter_sync: CounterSyncConfigSection::default(),
         overload_auto_enabled: false,
         semantic: SemanticConfigSection {
             enabled: true,

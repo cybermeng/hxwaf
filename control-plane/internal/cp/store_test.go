@@ -129,4 +129,29 @@ func TestFourEyesApprovalPublishRollbackTenantIsolationAndNeverDrop(t *testing.T
 	if err != nil || len(events) == 0 {
 		t.Fatalf("expected non-empty audit log for viewer, err=%v", err)
 	}
+
+	// Delta channel: since=0 returns full snapshot; since=1 replays only compact delta; unban cancels upsert.
+	delta0 := store.EmergencyDeltaSince("default", 0)
+	if !delta0.SnapshotRequired || delta0.Snapshot == nil || len(delta0.Snapshot.Entries) != 1 {
+		t.Fatalf("expected snapshot delta at since=0, got %+v", delta0)
+	}
+	if _, err := store.AddEmergencyBan(admin, "198.51.100.88", 60, "delta-ban"); err != nil {
+		t.Fatalf("add second ban: %v", err)
+	}
+	delta1 := store.EmergencyDeltaSince("default", 1)
+	if delta1.SnapshotRequired || delta1.Version != 2 || len(delta1.Upserts) != 1 || delta1.Upserts[0].CIDR != "198.51.100.88/32" {
+		t.Fatalf("expected incremental upsert delta, got %+v", delta1)
+	}
+	if _, err := store.RemoveEmergencyBan(admin, "198.51.100.88"); err != nil {
+		t.Fatalf("remove second ban: %v", err)
+	}
+	delta2 := store.EmergencyDeltaSince("default", 2)
+	if delta2.SnapshotRequired || delta2.Version != 3 || len(delta2.Deletes) != 1 || delta2.Deletes[0] != "198.51.100.88/32" {
+		t.Fatalf("expected incremental delete delta, got %+v", delta2)
+	}
+	// Combined window since=1..3 where 198.51.100.88 was added then deleted compacts to delete.
+	delta13 := store.EmergencyDeltaSince("default", 1)
+	if len(delta13.Upserts) != 0 || len(delta13.Deletes) != 1 || delta13.Deletes[0] != "198.51.100.88/32" {
+		t.Fatalf("expected compacted delta since=1..3, got %+v", delta13)
+	}
 }

@@ -7,7 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwap;
 use hxwaf_bundle::{
     load_bundle_with_lkg, persist_envelope_atomically, verify_and_compile_bundle,
-    CompiledEmergencyList, EmergencyList, SignedBundleEnvelope, CURRENT_SCHEMA_VERSION,
+    CompiledEmergencyList, EmergencyList, EmergencyListDelta, SignedBundleEnvelope,
+    CURRENT_SCHEMA_VERSION,
 };
 use hxwaf_config::{
     CidrMatcher, HealthState, OriginCloakingEvaluator, ProxyConfig, RouteConfig,
@@ -24,6 +25,8 @@ use hxwaf_telemetry::{AsyncAccessLogger, MetricsRegistry};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+
+use crate::counter::AsyncCounterReporter;
 
 const MAX_REMOTE_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -71,6 +74,7 @@ pub struct SharedState {
     pub emergency_list: ArcSwap<CompiledEmergencyList>,
     pub rate_limiter: Arc<RateLimiterEngine>,
     pub semantic_engine: Arc<SemanticEngine>,
+    pub counter_reporter: Arc<AsyncCounterReporter>,
     pub metrics: Arc<MetricsRegistry>,
     pub access_logger: AsyncAccessLogger,
     pub runtime_profile: RuntimeProfile,
@@ -132,6 +136,9 @@ impl SharedState {
             .map_err(|e| e.to_string())?,
         );
         let semantic_engine = Arc::new(SemanticEngine::from_config(&config.semantic));
+        let counter_reporter = Arc::new(AsyncCounterReporter::new(
+            config.counter_sync.max_pending_keys,
+        ));
 
         let runtime_profile = detect_runtime_profile();
         let profile_label = match runtime_profile {
@@ -232,6 +239,7 @@ impl SharedState {
             emergency_list: ArcSwap::from_pointee(initial_emergency),
             rate_limiter,
             semantic_engine,
+            counter_reporter,
             metrics,
             access_logger,
             runtime_profile,
@@ -245,6 +253,22 @@ impl SharedState {
             req_seq: AtomicU64::new(1),
             rr_counter: AtomicUsize::new(0),
         }))
+    }
+
+    pub async fn flush_counters_if_enabled(&self) -> Result<usize, String> {
+        if !self.config.counter_sync.enabled {
+            return Ok(0);
+        }
+        let Some(endpoint) = self.config.counter_sync.endpoint.as_deref() else {
+            return Ok(0);
+        };
+        self.counter_reporter
+            .flush_http(
+                endpoint,
+                self.config.counter_sync.auth_token.as_deref(),
+                &self.config.counter_sync.node_id,
+            )
+            .await
     }
 
     pub fn hot_key_sync_config(&self) -> HotKeySyncConfig {
@@ -626,7 +650,7 @@ impl SharedState {
         self.reload_policy_from_envelope(&env).map(|_| true)
     }
 
-    /// Pulls emergency IP/CIDR list from configured file or HTTP endpoint; `Ok(true)` if updated.
+    /// Pulls emergency IP/CIDR list (full snapshot or incremental delta) from configured file or HTTP endpoint.
     pub async fn reload_emergency_from_source(&self) -> Result<bool, String> {
         let Some(src) = self.config.policy.emergency_list_path.as_deref() else {
             return Ok(false);
@@ -634,7 +658,43 @@ impl SharedState {
         if !src.starts_with("http://") && !Path::new(src).exists() {
             return Ok(false);
         }
-        let raw = fetch_source_text(src).await?;
+        let is_delta_endpoint = src.starts_with("http://") && src.contains("/delta");
+        let fetch_url = if is_delta_endpoint {
+            let since = self.emergency_list.load().version;
+            let sep = if src.contains('?') { '&' } else { '?' };
+            format!("{src}{sep}since={since}")
+        } else {
+            src.to_string()
+        };
+        let raw = fetch_source_text(&fetch_url).await?;
+
+        if is_delta_endpoint {
+            let delta: EmergencyListDelta = serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid emergency delta JSON: {e}"))?;
+            let _guard = self
+                .emergency_write_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current = self.emergency_list.load();
+            if !delta.snapshot_required
+                && ((delta.version <= current.version && current.version != 0)
+                    || delta.version == 0)
+            {
+                return Ok(false);
+            }
+            let next = current
+                .apply_delta(&delta, &self.never_drop, now_millis())
+                .map_err(|e| e.to_string())?;
+            self.metrics
+                .emergency_list_version
+                .store(next.version, Ordering::Relaxed);
+            self.metrics
+                .emergency_delta_syncs
+                .fetch_add(1, Ordering::Relaxed);
+            self.emergency_list.store(Arc::new(next));
+            return Ok(true);
+        }
+
         let list: EmergencyList =
             serde_json::from_str(&raw).map_err(|e| format!("invalid emergency list JSON: {e}"))?;
         let _guard = self
@@ -801,6 +861,12 @@ async fn fetch_source_text(src: &str) -> Result<String, String> {
 }
 
 async fn http_get_plain(host_port: &str, path: &str) -> Result<String, String> {
+    if host_port.is_empty()
+        || host_port.bytes().any(|b| b <= b' ')
+        || path.bytes().any(|b| b <= b' ')
+    {
+        return Err("invalid HTTP policy endpoint host or path".to_string());
+    }
     timeout(Duration::from_secs(3), async {
         let mut stream = TcpStream::connect(host_port)
             .await
@@ -834,14 +900,69 @@ async fn http_get_plain(host_port: &str, path: &str) -> Result<String, String> {
         if status != 200 {
             return Err(format!("HTTP {status} from policy server"));
         }
-        Ok(body.to_string())
+        let is_chunked = head.lines().any(|line| {
+            line.split_once(':').is_some_and(|(name, val)| {
+                name.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && val.to_ascii_lowercase().contains("chunked")
+            })
+        });
+        if is_chunked {
+            decode_http_chunked_body(body)
+        } else {
+            Ok(body.to_string())
+        }
     })
     .await
     .map_err(|_| "policy fetch HTTP timeout".to_string())?
+}
+
+fn decode_http_chunked_body(body: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = body;
+    loop {
+        let Some((size_line, after_size)) = rest.split_once("\r\n") else {
+            return Err("malformed chunked HTTP body: missing chunk size CRLF".to_string());
+        };
+        let hex_part = size_line.split(';').next().unwrap_or(size_line).trim();
+        let size = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| format!("invalid HTTP chunk size '{hex_part}'"))?;
+        if size == 0 {
+            if !after_size.starts_with("\r\n") && after_size != "\r\n" && !after_size.is_empty() {
+                return Err("malformed chunked HTTP body: missing final CRLF".to_string());
+            }
+            return Ok(out);
+        }
+        if (out.len() as u64).saturating_add(size as u64) > MAX_REMOTE_BUNDLE_BYTES {
+            return Err("chunked policy response exceeds max size limit".to_string());
+        }
+        if after_size.len() < size + 2 {
+            return Err("truncated HTTP chunk payload".to_string());
+        }
+        let (chunk, tail) = after_size.split_at(size);
+        let Some(next_rest) = tail.strip_prefix("\r\n") else {
+            return Err("malformed HTTP chunk terminator".to_string());
+        };
+        out.push_str(chunk);
+        rest = next_rest;
+    }
 }
 
 pub fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_http_chunked_body;
+
+    #[test]
+    fn decodes_multi_chunk_json_and_rejects_malformed_chunks() {
+        let chunked = "7\r\n{\"ver\":\r\n3;ext=1\r\n12}\r\n0\r\n\r\n";
+        assert_eq!(decode_http_chunked_body(chunked).unwrap(), "{\"ver\":12}");
+
+        assert!(decode_http_chunked_body("zz\r\nab\r\n0\r\n\r\n").is_err());
+        assert!(decode_http_chunked_body("5\r\nabc\r\n0\r\n\r\n").is_err());
+    }
 }

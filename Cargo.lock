@@ -912,7 +912,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "hxwaf-bundle"
-version = "0.4.0-dev"
+version = "0.5.0-dev"
 dependencies = [
  "base64",
  "boring",
@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "hxwaf-config"
-version = "0.4.0-dev"
+version = "0.5.0-dev"
 dependencies = [
  "hxwaf-core",
  "ipnet",
@@ -940,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "hxwaf-core"
-version = "0.4.0-dev"
+version = "0.5.0-dev"
 dependencies = [
  "proptest",
  "serde",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "hxwaf-dsl"
-version = "0.4.0-dev"
+version = "0.5.0-dev"
 dependencies = [
  "hxwaf-core",
  "hxwaf-normalize",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "hxwaf-engine"
-version = "0.4.0-dev"
+version = "0.5.0-dev"
 dependencies = [
  "hxwaf-config",
  "hxwaf-core",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "hxwaf-match"
-version = "0.4.0-dev"
+version = "0.5.0-dev"
 dependencies = [
  "aho-corasick",
  "hxwaf-core",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "hxwaf-migrate"
-version = "0.4.0-dev"
+version = "0.5.0-dev"
 dependencies = [
  "clap",
  "hxwaf-bundle",
@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "hxwaf-normalize"
-version = "0.4.0-dev"
+version = "0.5.0-dev"
 dependencies = [
  "hxwaf-core",
  "serde",
@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "hxwaf-proxy"
-version = "0.4.0-dev"
+version = "0.5.0-dev"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "hxwaf-ratelimit"
-version = "0.4.0-dev"
+version = "0.5.0-dev"
 dependencies = [
  "boring",
  "hex",
@@ -1042,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "hxwaf-replay"
-version = "0.4.0-dev"
+version = "0.5.0-dev"
 dependencies = [
  "clap",
  "hxwaf-bundle",
@@ -1056,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "hxwaf-rule-test"
-version = "0.4.0-dev"
+version = "0.5.0-dev"
 dependencies = [
  "clap",
  "hxwaf-dsl",
@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "hxwaf-telemetry"
-version = "0.4.0-dev"
+version = "0.5.0-dev"
 dependencies = [
  "serde",
  "serde_json",
@@ -1073,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "hxwafctl"
-version = "0.4.0-dev"
+version = "0.5.0-dev"
 dependencies = [
  "clap",
  "hxwaf-bundle",

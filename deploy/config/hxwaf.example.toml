@@ -17,12 +17,12 @@ global_fail_open = false
 # prefer_pq_kex = true
 # allow_tls_1_2 = false
 
-# Optional v0.2 signed policy bundle + emergency list configuration:
+# Optional v0.2/v0.5 signed policy bundle + emergency list (or incremental delta endpoint) configuration:
 # [policy]
-# bundle_path = "/var/lib/hxwaf/policy.bundle.json"
+# bundle_path = "/var/lib/hxwaf/policy.bundle.json" # or http://127.0.0.1:8090/api/v1/dataplane/bundles/latest
 # lkg_bundle_path = "/var/lib/hxwaf/policy.bundle.lkg.json"
 # public_key_hex = "<64-char hex Ed25519 public key>"
-# emergency_list_path = "/var/lib/hxwaf/emergency.json"
+# emergency_list_path = "http://127.0.0.1:8090/api/v1/dataplane/emergency/delta"
 # poll_interval_ms = 5000
 # emergency_poll_interval_ms = 2000
 
@@ -57,6 +57,15 @@ hot_block_ttl_ms = 3000
 # peers = ["10.0.1.12:19100"]
 # shared_secret_env = "HXWAF_HOTKEY_SECRET" # >= 32 bytes required when enabled (or shared_secret)
 # node_id = "edge-node-01"
+
+# v0.5 centralized async global counting (Scheme C):
+# [counter_sync]
+# enabled = false
+# endpoint = "http://127.0.0.1:8090/api/v1/dataplane/counters/report"
+# auth_token = "<dataplane bearer token>"
+# node_id = "edge-node-01"
+# flush_interval_ms = 2000
+# max_pending_keys = 16384
 
 # v0.4 semantic SQLi/XSS/CMDi inspection, bounded normalization & exemptions:
 [semantic]

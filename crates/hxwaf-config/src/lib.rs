@@ -15,9 +15,10 @@ pub use network::{
 };
 pub use proxy_config::{
     load_config_with_lkg, normalize_host, sni_hostname, ConfigLoadError, ConfigSource,
-    HotKeySyncConfigSection, PolicySyncConfig, ProxyConfig, RateLimitDimensionConfig,
-    RateLimitModeConfig, RateLimitRuleConfigEntry, RouteConfig, SemanticConfigSection,
-    SemanticExemptionConfig, SemanticModeConfig, TlsListenConfig, UpstreamConfig,
+    CounterSyncConfigSection, HotKeySyncConfigSection, PolicySyncConfig, ProxyConfig,
+    RateLimitDimensionConfig, RateLimitModeConfig, RateLimitRuleConfigEntry, RouteConfig,
+    SemanticConfigSection, SemanticExemptionConfig, SemanticModeConfig, TlsListenConfig,
+    UpstreamConfig,
 };
 
 /// Immutable, content-addressed, signed policy bundle manifest (platform-independent).
@@ -237,6 +238,7 @@ mod tests {
             rate_limit_max_keys: 4096,
             rate_limits: vec![],
             hot_key_sync: HotKeySyncConfigSection::default(),
+            counter_sync: CounterSyncConfigSection::default(),
             overload_auto_enabled: true,
             semantic: SemanticConfigSection::default(),
             routes: vec![
@@ -408,6 +410,7 @@ mod tests {
             rate_limit_max_keys: 4096,
             rate_limits: vec![],
             hot_key_sync: HotKeySyncConfigSection::default(),
+            counter_sync: CounterSyncConfigSection::default(),
             overload_auto_enabled: true,
             semantic: SemanticConfigSection::default(),
             routes: vec![base_route],
@@ -518,5 +521,28 @@ mod tests {
 
         sem_cfg.routes[0].paranoia_level = Some(0);
         assert!(sem_cfg.validate().is_err());
+
+        // v0.5 counter_sync endpoint and auth_token hygiene checks.
+        sem_cfg.routes[0].paranoia_level = None;
+        sem_cfg.counter_sync = CounterSyncConfigSection {
+            enabled: true,
+            endpoint: Some("http://".to_string()),
+            auth_token: Some("ok-token".to_string()),
+            node_id: "node-1".to_string(),
+            flush_interval_ms: 2000,
+            max_pending_keys: 1024,
+        };
+        assert!(sem_cfg.validate().is_err());
+
+        sem_cfg.counter_sync.endpoint = Some("http://127.0.0.1:8090/report\r\nX: bad".to_string());
+        assert!(sem_cfg.validate().is_err());
+
+        sem_cfg.counter_sync.endpoint =
+            Some("http://127.0.0.1:8090/api/v1/dataplane/counters/report".to_string());
+        sem_cfg.counter_sync.auth_token = Some("bad\r\ntoken".to_string());
+        assert!(sem_cfg.validate().is_err());
+
+        sem_cfg.counter_sync.auth_token = Some("good-token".to_string());
+        assert!(sem_cfg.validate().is_ok());
     }
 }

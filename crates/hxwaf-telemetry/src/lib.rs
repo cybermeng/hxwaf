@@ -4,9 +4,11 @@
 
 pub mod access_log;
 pub mod metrics;
+pub mod security_event;
 
 pub use access_log::{AccessLogRecord, AsyncAccessLogger};
 pub use metrics::{LatencyHistogram, MetricsRegistry};
+pub use security_event::SecurityEvent;
 
 /// Deterministic length- and character-class-preserving redactor.
 ///

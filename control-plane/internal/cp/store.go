@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -94,6 +95,25 @@ type EmergencyList struct {
 	Signature   *string          `json:"signature,omitempty"`
 }
 
+// EmergencyDelta represents an incremental or snapshot-fallback dynamic list update.
+type EmergencyDelta struct {
+	Version          uint64           `json:"version"`
+	BaseVersion      uint64           `json:"base_version"`
+	UpdatedAtMs      uint64           `json:"updated_at_ms"`
+	SnapshotRequired bool             `json:"snapshot_required"`
+	Upserts          []EmergencyEntry `json:"upserts"`
+	Deletes          []string         `json:"deletes"`
+	Snapshot         *EmergencyList   `json:"snapshot,omitempty"`
+}
+
+const maxEmergencyDeltaHistory = 1024
+
+type deltaRecord struct {
+	version uint64
+	upsert  *EmergencyEntry
+	delCIDR string
+}
+
 // AuditEvent is an append-only record of control-plane mutations.
 type AuditEvent struct {
 	Seq       uint64    `json:"seq"`
@@ -108,8 +128,10 @@ type AuditEvent struct {
 }
 
 type tenantEmergency struct {
-	ver     uint64
-	entries map[string]EmergencyEntry
+	ver           uint64
+	minHistoryVer uint64
+	entries       map[string]EmergencyEntry
+	history       []deltaRecord
 }
 
 // Store provides thread-safe multi-tenant state for policy drafts, 4-eyes approval,
@@ -446,14 +468,16 @@ func (s *Store) AddEmergencyBan(actor Actor, cidr string, ttlSeconds uint64, rea
 
 	exp := time.Now().Add(time.Duration(ttlSeconds) * time.Second).UnixMilli()
 	norm := prefix.String()
-	te := s.ensureEmergencyLocked(actor.Tenant)
-	te.entries[norm] = EmergencyEntry{
+	entry := EmergencyEntry{
 		CIDR:        norm,
 		Action:      "block",
 		ExpiresAtMs: &exp,
 		Reason:      reason,
 	}
+	te := s.ensureEmergencyLocked(actor.Tenant)
+	te.entries[norm] = entry
 	te.ver++
+	s.appendDeltaLocked(te, deltaRecord{version: te.ver, upsert: &entry})
 	s.appendAuditLocked(actor, "emergency.ban", norm, "ok", reason)
 	return s.currentEmergencyListLocked(actor.Tenant), nil
 }
@@ -475,8 +499,90 @@ func (s *Store) RemoveEmergencyBan(actor Actor, cidr string) (EmergencyList, err
 	te := s.ensureEmergencyLocked(actor.Tenant)
 	delete(te.entries, norm)
 	te.ver++
+	s.appendDeltaLocked(te, deltaRecord{version: te.ver, delCIDR: norm})
 	s.appendAuditLocked(actor, "emergency.unban", norm, "ok", "")
 	return s.currentEmergencyListLocked(actor.Tenant), nil
+}
+
+// EmergencyDeltaSince returns compact incremental updates since sinceVer, or a full snapshot if needed.
+func (s *Store) EmergencyDeltaSince(tenant string, sinceVer uint64) EmergencyDelta {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if tenant == "" {
+		tenant = "default"
+	}
+	nowMs := uint64(time.Now().UnixMilli())
+	te := s.emergencyByTen[tenant]
+	if te == nil {
+		return EmergencyDelta{
+			Version:          0,
+			BaseVersion:      sinceVer,
+			UpdatedAtMs:      nowMs,
+			SnapshotRequired: false,
+			Upserts:          []EmergencyEntry{},
+			Deletes:          []string{},
+		}
+	}
+	if sinceVer == te.ver {
+		return EmergencyDelta{
+			Version:          te.ver,
+			BaseVersion:      sinceVer,
+			UpdatedAtMs:      nowMs,
+			SnapshotRequired: false,
+			Upserts:          []EmergencyEntry{},
+			Deletes:          []string{},
+		}
+	}
+	if sinceVer > 0 && sinceVer >= te.minHistoryVer && sinceVer < te.ver {
+		upserts := make(map[string]EmergencyEntry)
+		deletes := make(map[string]bool)
+		for _, rec := range te.history {
+			if rec.version <= sinceVer {
+				continue
+			}
+			if rec.upsert != nil {
+				delete(deletes, rec.upsert.CIDR)
+				upserts[rec.upsert.CIDR] = *rec.upsert
+			} else if rec.delCIDR != "" {
+				delete(upserts, rec.delCIDR)
+				deletes[rec.delCIDR] = true
+			}
+		}
+		upsSlice := make([]EmergencyEntry, 0, len(upserts))
+		for _, e := range upserts {
+			if e.ExpiresAtMs != nil && *e.ExpiresAtMs <= int64(nowMs) {
+				continue
+			}
+			upsSlice = append(upsSlice, e)
+		}
+		sort.Slice(upsSlice, func(i, j int) bool {
+			return upsSlice[i].CIDR < upsSlice[j].CIDR
+		})
+		delSlice := make([]string, 0, len(deletes))
+		for c := range deletes {
+			delSlice = append(delSlice, c)
+		}
+		sort.Strings(delSlice)
+		return EmergencyDelta{
+			Version:          te.ver,
+			BaseVersion:      sinceVer,
+			UpdatedAtMs:      nowMs,
+			SnapshotRequired: false,
+			Upserts:          upsSlice,
+			Deletes:          delSlice,
+		}
+	}
+
+	snap := s.currentEmergencyListLocked(tenant)
+	return EmergencyDelta{
+		Version:          te.ver,
+		BaseVersion:      sinceVer,
+		UpdatedAtMs:      nowMs,
+		SnapshotRequired: true,
+		Upserts:          []EmergencyEntry{},
+		Deletes:          []string{},
+		Snapshot:         &snap,
+	}
 }
 
 // CurrentEmergencyList returns the active tenant emergency list pruned of expired entries.
@@ -524,10 +630,22 @@ func (s *Store) ListVersionsForActor(actor Actor) ([]PublishedVersion, error) {
 func (s *Store) ensureEmergencyLocked(tenant string) *tenantEmergency {
 	te, ok := s.emergencyByTen[tenant]
 	if !ok {
-		te = &tenantEmergency{entries: make(map[string]EmergencyEntry)}
+		te = &tenantEmergency{
+			minHistoryVer: 1,
+			entries:       make(map[string]EmergencyEntry),
+		}
 		s.emergencyByTen[tenant] = te
 	}
 	return te
+}
+
+func (s *Store) appendDeltaLocked(te *tenantEmergency, rec deltaRecord) {
+	te.history = append(te.history, rec)
+	if len(te.history) > maxEmergencyDeltaHistory {
+		drop := len(te.history) - maxEmergencyDeltaHistory
+		te.history = append([]deltaRecord(nil), te.history[drop:]...)
+		te.minHistoryVer = te.history[0].version
+	}
 }
 
 func (s *Store) signAndRecordVersionLocked(

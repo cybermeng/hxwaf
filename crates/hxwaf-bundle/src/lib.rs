@@ -70,6 +70,24 @@ pub struct EmergencyList {
     pub signature: Option<String>,
 }
 
+/// Incremental or snapshot-fallback dynamic emergency list update from Control Plane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EmergencyListDelta {
+    pub version: u64,
+    #[serde(default)]
+    pub base_version: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub snapshot_required: bool,
+    #[serde(default)]
+    pub upserts: Vec<EmergencyEntry>,
+    #[serde(default)]
+    pub deletes: Vec<String>,
+    #[serde(default)]
+    pub snapshot: Option<EmergencyList>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmergencyMatch {
     pub action: EmergencyAction,
@@ -196,6 +214,66 @@ impl CompiledEmergencyList {
             expires_at_ms,
             reason,
         });
+        Ok(next)
+    }
+
+    /// Applies an incremental `EmergencyListDelta` (or falls back to full `snapshot` compilation),
+    /// enforcing Never-Drop protection and capacity limits.
+    pub fn apply_delta(
+        &self,
+        delta: &EmergencyListDelta,
+        never_drop: &CidrMatcher,
+        now_ms: u64,
+    ) -> Result<Self, BundleSyncError> {
+        if delta.snapshot_required {
+            let snap = delta.snapshot.as_ref().ok_or_else(|| {
+                BundleSyncError::Crypto(
+                    "delta requires snapshot but snapshot field is missing".to_string(),
+                )
+            })?;
+            return Self::compile(snap, never_drop);
+        }
+        if delta.version <= self.version && self.version != 0 {
+            return Ok(self.clone());
+        }
+        if delta.base_version != self.version {
+            return Err(BundleSyncError::Crypto(format!(
+                "emergency delta base_version {} does not match local version {}",
+                delta.base_version, self.version
+            )));
+        }
+
+        let mut next = self.clone();
+        next.entries
+            .retain(|e| e.expires_at_ms.is_none_or(|exp| now_ms < exp));
+
+        for del_raw in &delta.deletes {
+            let del_net = parse_ip_or_cidr(del_raw)?;
+            next.entries.retain(|e| e.net != del_net);
+        }
+
+        for entry in &delta.upserts {
+            let net = parse_ip_or_cidr(&entry.cidr)?;
+            if entry.action == EmergencyAction::Block && overlaps_never_drop(net, never_drop) {
+                next.skipped_never_drop += 1;
+                continue;
+            }
+            next.entries.retain(|e| e.net != net);
+            if next.entries.len() >= MAX_EMERGENCY_ENTRIES {
+                return Err(BundleSyncError::EmergencyListFull {
+                    limit: MAX_EMERGENCY_ENTRIES,
+                });
+            }
+            next.entries.push(CompiledEmergencyEntry {
+                net,
+                action: entry.action,
+                expires_at_ms: entry.expires_at_ms,
+                reason: entry.reason.clone(),
+            });
+        }
+
+        next.version = delta.version;
+        next.updated_at_ms = delta.updated_at_ms;
         Ok(next)
     }
 }
@@ -640,5 +718,101 @@ mod tests {
             compiled.check(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50)), 2500),
             None
         );
+    }
+
+    #[test]
+    fn emergency_delta_applies_upserts_deletes_never_drop_and_snapshot_fallback() {
+        let never_drop = CidrMatcher::compile(&["10.10.0.0/16".to_string()], "nd").unwrap();
+        let snap_delta = EmergencyListDelta {
+            version: 2,
+            base_version: 0,
+            updated_at_ms: 1000,
+            snapshot_required: true,
+            upserts: Vec::new(),
+            deletes: Vec::new(),
+            snapshot: Some(EmergencyList {
+                version: 2,
+                updated_at_ms: 1000,
+                entries: vec![EmergencyEntry {
+                    cidr: "203.0.113.10".to_string(),
+                    action: EmergencyAction::Block,
+                    expires_at_ms: None,
+                    reason: "init".to_string(),
+                }],
+                signature: None,
+            }),
+        };
+        let t1 = CompiledEmergencyList::empty()
+            .apply_delta(&snap_delta, &never_drop, 1000)
+            .unwrap();
+        assert_eq!(t1.version, 2);
+        assert!(t1
+            .check(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 1100)
+            .is_some());
+
+        let inc_delta = EmergencyListDelta {
+            version: 3,
+            base_version: 2,
+            updated_at_ms: 1200,
+            snapshot_required: false,
+            upserts: vec![
+                EmergencyEntry {
+                    cidr: "10.10.9.9".to_string(),
+                    action: EmergencyAction::Block,
+                    expires_at_ms: None,
+                    reason: "never-drop-must-skip".to_string(),
+                },
+                EmergencyEntry {
+                    cidr: "198.51.100.44".to_string(),
+                    action: EmergencyAction::Block,
+                    expires_at_ms: None,
+                    reason: "brute-force".to_string(),
+                },
+            ],
+            deletes: vec!["203.0.113.10".to_string()],
+            snapshot: None,
+        };
+        let t2 = t1.apply_delta(&inc_delta, &never_drop, 1200).unwrap();
+        assert_eq!(t2.version, 3);
+        assert_eq!(t2.skipped_never_drop, 1);
+        assert!(t2
+            .check(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 1300)
+            .is_none());
+        assert!(t2
+            .check(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44)), 1300)
+            .is_some());
+
+        // Misaligned base_version must fail when snapshot_required is false.
+        let bad_chain = EmergencyListDelta {
+            version: 4,
+            base_version: 1,
+            updated_at_ms: 1400,
+            snapshot_required: false,
+            upserts: Vec::new(),
+            deletes: Vec::new(),
+            snapshot: None,
+        };
+        assert!(t2.apply_delta(&bad_chain, &never_drop, 1400).is_err());
+
+        // snapshot_required resets state even when control plane restarts at a lower version.
+        let reset_snap = EmergencyListDelta {
+            version: 1,
+            base_version: 0,
+            updated_at_ms: 1500,
+            snapshot_required: true,
+            upserts: Vec::new(),
+            deletes: Vec::new(),
+            snapshot: Some(EmergencyList {
+                version: 1,
+                updated_at_ms: 1500,
+                entries: Vec::new(),
+                signature: None,
+            }),
+        };
+        let t3 = t2.apply_delta(&reset_snap, &never_drop, 1500).unwrap();
+        assert_eq!(t3.version, 1);
+        assert!(t3
+            .check(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44)), 1600)
+            .is_none());
     }
 }

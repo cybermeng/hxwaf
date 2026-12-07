@@ -220,6 +220,47 @@ impl Default for SemanticConfigSection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CounterSyncConfigSection {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub auth_token: Option<String>,
+    #[serde(default = "default_counter_node_id")]
+    pub node_id: String,
+    #[serde(default = "default_counter_flush_interval_ms")]
+    pub flush_interval_ms: u64,
+    #[serde(default = "default_counter_max_pending_keys")]
+    pub max_pending_keys: usize,
+}
+
+fn default_counter_node_id() -> String {
+    "hxwaf-edge-1".to_string()
+}
+
+fn default_counter_flush_interval_ms() -> u64 {
+    2000
+}
+
+fn default_counter_max_pending_keys() -> usize {
+    16384
+}
+
+impl Default for CounterSyncConfigSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: None,
+            auth_token: None,
+            node_id: default_counter_node_id(),
+            flush_interval_ms: default_counter_flush_interval_ms(),
+            max_pending_keys: default_counter_max_pending_keys(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyConfig {
     pub listen: String,
     pub admin_listen: String,
@@ -249,6 +290,8 @@ pub struct ProxyConfig {
     pub rate_limits: Vec<RateLimitRuleConfigEntry>,
     #[serde(default)]
     pub hot_key_sync: HotKeySyncConfigSection,
+    #[serde(default)]
+    pub counter_sync: CounterSyncConfigSection,
     #[serde(default = "default_true")]
     pub overload_auto_enabled: bool,
     #[serde(default)]
@@ -665,6 +708,45 @@ impl ProxyConfig {
                         ex.id, rid
                     )));
                 }
+            }
+        }
+
+        if self.counter_sync.enabled {
+            let valid_ep = self.counter_sync.endpoint.as_deref().is_some_and(|e| {
+                let Some(rest) = e.strip_prefix("http://") else {
+                    return false;
+                };
+                let host = rest.split('/').next().unwrap_or("");
+                !host.is_empty() && !e.bytes().any(|b| b <= b' ')
+            });
+            if !valid_ep {
+                return Err(ConfigLoadError::Validation(
+                    "counter_sync.endpoint must be a valid http:// URL without whitespace or control chars when counter_sync.enabled=true"
+                        .to_string(),
+                ));
+            }
+            if let Some(tok) = self.counter_sync.auth_token.as_deref() {
+                if tok.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                    return Err(ConfigLoadError::Validation(
+                        "counter_sync.auth_token must not contain CR, LF, or NUL".to_string(),
+                    ));
+                }
+            }
+            if self.counter_sync.node_id.trim().is_empty() {
+                return Err(ConfigLoadError::Validation(
+                    "counter_sync.node_id must not be empty when counter_sync.enabled=true"
+                        .to_string(),
+                ));
+            }
+            if self.counter_sync.flush_interval_ms < 200 {
+                return Err(ConfigLoadError::Validation(
+                    "counter_sync.flush_interval_ms must be >= 200".to_string(),
+                ));
+            }
+            if !(64..=100_000).contains(&self.counter_sync.max_pending_keys) {
+                return Err(ConfigLoadError::Validation(
+                    "counter_sync.max_pending_keys must be between 64 and 100000".to_string(),
+                ));
             }
         }
 

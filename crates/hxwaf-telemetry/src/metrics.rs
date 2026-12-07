@@ -63,6 +63,7 @@ pub struct MetricsRegistry {
     pub policy_shadow_hits: AtomicU64,
     pub emergency_list_version: AtomicU64,
     pub emergency_blocks: AtomicU64,
+    pub emergency_delta_syncs: AtomicU64,
     pub ratelimit_blocked: AtomicU64,
     pub ratelimit_shadow: AtomicU64,
     pub ratelimit_hotkey_blocks: AtomicU64,
@@ -100,6 +101,7 @@ impl MetricsRegistry {
             policy_shadow_hits: AtomicU64::new(0),
             emergency_list_version: AtomicU64::new(0),
             emergency_blocks: AtomicU64::new(0),
+            emergency_delta_syncs: AtomicU64::new(0),
             ratelimit_blocked: AtomicU64::new(0),
             ratelimit_shadow: AtomicU64::new(0),
             ratelimit_hotkey_blocks: AtomicU64::new(0),
@@ -288,6 +290,17 @@ impl MetricsRegistry {
             out,
             "hxwaf_emergency_blocks_total {}",
             self.emergency_blocks.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP hxwaf_emergency_delta_syncs_total Incremental emergency list delta syncs applied"
+        );
+        let _ = writeln!(out, "# TYPE hxwaf_emergency_delta_syncs_total counter");
+        let _ = writeln!(
+            out,
+            "hxwaf_emergency_delta_syncs_total {}",
+            self.emergency_delta_syncs.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(

@@ -76,9 +76,13 @@ impl BackgroundService for PolicySyncBackgroundService {
 
         let mut policy_tick = tokio::time::interval(policy_interval);
         let mut emergency_tick = tokio::time::interval(emergency_interval);
+        let counter_interval =
+            Duration::from_millis(self.state.config.counter_sync.flush_interval_ms.max(200));
+        let mut counter_tick = tokio::time::interval(counter_interval);
         let mut cpu_tick = tokio::time::interval(Duration::from_secs(1));
         policy_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         emergency_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        counter_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         cpu_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         let mut cpu_sampler = ProcCpuSampler::default();
@@ -98,6 +102,11 @@ impl BackgroundService for PolicySyncBackgroundService {
                 _ = emergency_tick.tick() => {
                     if let Err(err) = self.state.reload_emergency_from_source().await {
                         eprintln!("emergency list sync error (kept active list): {err}");
+                    }
+                }
+                _ = counter_tick.tick(), if self.state.config.counter_sync.enabled => {
+                    if let Err(err) = self.state.flush_counters_if_enabled().await {
+                        eprintln!("counter sync flush error: {err}");
                     }
                 }
                 _ = cpu_tick.tick(), if self.state.config.overload_auto_enabled => {

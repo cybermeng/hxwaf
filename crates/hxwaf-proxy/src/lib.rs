@@ -3,11 +3,13 @@
 //! HXWAF v0.1 Pingora L7 data plane library interface.
 
 pub mod admin;
+pub mod counter;
 pub mod proxy;
 pub mod state;
 pub mod sync;
 
 pub use admin::{serve_admin, AdminBackgroundService};
+pub use counter::AsyncCounterReporter;
 use hxwaf_config::TlsListenConfig;
 use pingora::listeners::tls::TlsSettings;
 use pingora::tls::ssl::SslVersion;

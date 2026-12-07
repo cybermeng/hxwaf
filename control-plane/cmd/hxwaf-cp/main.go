@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"hxwaf/control-plane/internal/bundle"
+	"hxwaf/control-plane/internal/counter"
 	"hxwaf/control-plane/internal/cp"
 	"hxwaf/control-plane/internal/rollout"
 )
@@ -66,7 +67,8 @@ func main() {
 		log.Fatalf("init store: %v", err)
 	}
 	rc := rollout.NewController(store)
-	srv := NewServer(store, rc, tokens)
+	agg := counter.NewAggregator(store, 65536)
+	srv := NewServer(store, rc, agg, tokens)
 
 	httpSrv := &http.Server{
 		Addr:              *listen,

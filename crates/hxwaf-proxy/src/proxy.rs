@@ -290,6 +290,11 @@ impl ProxyHttp for HxwafProxy {
             .extract_client_ip(peer_ip, &header_refs);
         ctx.client_ip = resolution.client_ip.to_string();
         ctx.cdn_vendor = resolution.cdn_vendor.clone();
+        if self.state.config.counter_sync.enabled {
+            self.state
+                .counter_reporter
+                .record("client_ip", &ctx.client_ip, 1);
+        }
 
         if let Some(cookie_name) = sticky_cookie_name.as_deref() {
             ctx.sticky_key =

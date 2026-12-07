@@ -1,0 +1,102 @@
+# HXWAF v0.5 Vector Observability Pipeline (Access/Security JSONL -> OCSF -> Kafka + ClickHouse)
+# Enforces bounded disk buffers and `drop_newest` backpressure so Kafka/ClickHouse outages
+# never block or OOM the HXWAF data plane (Chaos C-04).
+
+data_dir = "/var/lib/vector-hxwaf"
+
+[sources.hxwaf_access_log]
+type = "file"
+include = ["/var/log/hxwaf/hxwaf-access.log"]
+read_from = "end"
+
+[transforms.parse_access_json]
+type = "remap"
+inputs = ["hxwaf_access_log"]
+source = '''
+parsed, err = parse_json(.message)
+if err == null && is_object(parsed) {
+  . = parsed
+} else {
+  . = {}
+}
+'''
+
+[transforms.filter_security_events]
+type = "filter"
+inputs = ["parse_access_json"]
+condition = '(to_string(.action) ?? "") == "block" || starts_with(to_string(.action) ?? "", "shadow")'
+
+[transforms.to_ocsf_finding]
+type = "remap"
+inputs = ["filter_security_events"]
+source = '''
+action = to_string(.action) ?? ""
+reason = to_string(.reason) ?? ""
+req_id = to_string(.request_id) ?? ""
+client_ip = to_string(.client_ip) ?? ""
+method = to_string(.method) ?? ""
+host = to_string(.host) ?? ""
+path = to_string(.path) ?? ""
+
+. = {
+  "class_uid": 2004,
+  "class_name": "Detection Finding",
+  "category_uid": 2,
+  "category_name": "Findings",
+  "activity_id": 1,
+  "type_uid": 200401,
+  "time": .ts_ms ?? 0,
+  "severity_id": if action == "block" { 4 } else { 2 },
+  "disposition_id": if action == "block" { 2 } else { 1 },
+  "metadata": {
+    "product": {
+      "name": "HXWAF",
+      "vendor_name": "HXWAF"
+    },
+    "correlation_uid": req_id
+  },
+  "src_endpoint": { "ip": client_ip },
+  "http_request": {
+    "http_method": method,
+    "url": {
+      "hostname": host,
+      "path": path
+    }
+  },
+  "finding_info": {
+    "uid": req_id,
+    "title": join!([action, reason], ":"),
+    "analytic": {
+      "name": "hxwaf-pipeline",
+      "type_id": 1
+    }
+  },
+  "unmapped": {
+    "action": action,
+    "reason": reason,
+    "matched_rules": .matched_rules ?? [],
+    "policy_version": .policy_version ?? 0
+  }
+}
+'''
+
+[sinks.kafka_security_events]
+type = "kafka"
+inputs = ["to_ocsf_finding"]
+bootstrap_servers = "${HXWAF_KAFKA_BROKERS:-127.0.0.1:9092}"
+topic = "hxwaf.security.events"
+encoding.codec = "json"
+buffer.type = "disk"
+buffer.max_size = 536870912
+buffer.when_full = "drop_newest"
+
+[sinks.clickhouse_access_logs]
+type = "clickhouse"
+inputs = ["parse_access_json"]
+endpoint = "${HXWAF_CLICKHOUSE_URL:-http://127.0.0.1:8123}"
+database = "hxwaf"
+table = "hxwaf_access_logs"
+skip_unknown_fields = true
+buffer.type = "disk"
+buffer.max_size = 536870912
+buffer.when_full = "drop_newest"

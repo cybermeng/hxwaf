@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"hxwaf/control-plane/internal/counter"
 	"hxwaf/control-plane/internal/cp"
 	"hxwaf/control-plane/internal/rollout"
 )
@@ -52,19 +53,26 @@ func (a *TokenAuthenticator) Authenticate(r *http.Request) (cp.Actor, bool) {
 	return matched, found == 1
 }
 
-// Server exposes the v0.5 Control Plane management API and Data Plane pull endpoints.
+// Server exposes the v0.5 Control Plane management API and Data Plane pull/counter endpoints.
 type Server struct {
 	store   *cp.Store
 	rollout *rollout.Controller
+	counter *counter.Aggregator
 	auth    *TokenAuthenticator
 	mux     *http.ServeMux
 }
 
 // NewServer constructs an HTTP handler for the Go Control Plane.
-func NewServer(store *cp.Store, rc *rollout.Controller, tokens map[string]cp.Actor) *Server {
+func NewServer(
+	store *cp.Store,
+	rc *rollout.Controller,
+	agg *counter.Aggregator,
+	tokens map[string]cp.Actor,
+) *Server {
 	s := &Server{
 		store:   store,
 		rollout: rc,
+		counter: agg,
 		auth:    NewTokenAuthenticator(tokens),
 		mux:     http.NewServeMux(),
 	}
@@ -84,11 +92,15 @@ func (s *Server) routes() {
 		writeJSON(w, http.StatusOK, map[string]string{"public_key_hex": s.store.PublicKeyHex()})
 	})
 
-	// Data-plane pull endpoints (ADR-0004: pull-only, immutable signed bundles + emergency list).
+	// Data-plane pull endpoints (ADR-0004: pull-only, immutable signed bundles + emergency snapshot/delta).
 	s.mux.HandleFunc("GET /api/v1/dataplane/bundles/latest", s.handleDataplaneLatestBundle)
 	s.mux.HandleFunc("GET /api/v1/dataplane/emergency", s.handleDataplaneEmergency)
+	s.mux.HandleFunc("GET /api/v1/dataplane/emergency/delta", s.handleDataplaneEmergencyDelta)
 
-	// Management endpoints (Bearer Auth + RBAC + 4-eyes + audit).
+	// Management & global counter endpoints (Bearer Auth + RBAC + 4-eyes + audit).
+	s.mux.HandleFunc("POST /api/v1/counter-rules", s.withAuth(s.handleCreateCounterRule))
+	s.mux.HandleFunc("GET /api/v1/counter-rules", s.withAuth(s.handleListCounterRules))
+	s.mux.HandleFunc("POST /api/v1/dataplane/counters/report", s.withAuth(s.handleReportCounters))
 	s.mux.HandleFunc("POST /api/v1/drafts", s.withAuth(s.handleCreateDraft))
 	s.mux.HandleFunc("POST /api/v1/drafts/{id}/submit", s.withAuth(s.handleSubmitDraft))
 	s.mux.HandleFunc("POST /api/v1/drafts/{id}/approve", s.withAuth(s.handleApproveDraft))
@@ -136,6 +148,63 @@ func (s *Server) handleDataplaneEmergency(w http.ResponseWriter, r *http.Request
 		tenant = "default"
 	}
 	writeJSON(w, http.StatusOK, s.store.CurrentEmergencyList(tenant))
+}
+
+func (s *Server) handleDataplaneEmergencyDelta(w http.ResponseWriter, r *http.Request) {
+	tenant := strings.TrimSpace(r.URL.Query().Get("tenant"))
+	if tenant == "" {
+		tenant = "default"
+	}
+	var since uint64
+	if rawSince := strings.TrimSpace(r.URL.Query().Get("since")); rawSince != "" {
+		parsed, err := strconv.ParseUint(rawSince, 10, 64)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid since parameter"})
+			return
+		}
+		since = parsed
+	}
+	writeJSON(w, http.StatusOK, s.store.EmergencyDeltaSince(tenant, since))
+}
+
+func (s *Server) handleCreateCounterRule(w http.ResponseWriter, r *http.Request, actor cp.Actor) {
+	var rule counter.CounterRule
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&rule); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	saved, err := s.counter.AddRule(actor, rule)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, saved)
+}
+
+func (s *Server) handleListCounterRules(w http.ResponseWriter, _ *http.Request, actor cp.Actor) {
+	rules, err := s.counter.ListRulesForActor(actor)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rules)
+}
+
+func (s *Server) handleReportCounters(w http.ResponseWriter, r *http.Request, actor cp.Actor) {
+	var req struct {
+		NodeID string               `json:"node_id"`
+		Events []counter.CountEvent `json:"events"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := s.counter.IngestBatch(actor, req.NodeID, req.Events)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request, actor cp.Actor) {
@@ -335,9 +404,16 @@ func decodeOptionalJSON(w http.ResponseWriter, body io.ReadCloser, limit int64, 
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	buf, err := json.Marshal(v)
+	if err != nil {
+		buf = []byte(`{"error":"internal marshal error"}`)
+		status = http.StatusInternalServerError
+	}
+	buf = append(buf, '\n')
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(buf)))
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(buf)
 }
 
 func writeError(w http.ResponseWriter, err error) {
@@ -355,7 +431,9 @@ func writeError(w http.ResponseWriter, err error) {
 		errors.Is(err, cp.ErrInvalidCIDR),
 		errors.Is(err, cp.ErrInvalidTTL),
 		errors.Is(err, cp.ErrInvalidPayload),
-		errors.Is(err, rollout.ErrInvalidRollout):
+		errors.Is(err, rollout.ErrInvalidRollout),
+		errors.Is(err, counter.ErrInvalidRule),
+		errors.Is(err, counter.ErrInvalidBatch):
 		status = http.StatusBadRequest
 	}
 	writeJSON(w, status, map[string]string{"error": err.Error()})
