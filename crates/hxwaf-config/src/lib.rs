@@ -16,7 +16,8 @@ pub use network::{
 pub use proxy_config::{
     load_config_with_lkg, normalize_host, sni_hostname, ConfigLoadError, ConfigSource,
     HotKeySyncConfigSection, PolicySyncConfig, ProxyConfig, RateLimitDimensionConfig,
-    RateLimitModeConfig, RateLimitRuleConfigEntry, RouteConfig, TlsListenConfig, UpstreamConfig,
+    RateLimitModeConfig, RateLimitRuleConfigEntry, RouteConfig, SemanticConfigSection,
+    SemanticExemptionConfig, SemanticModeConfig, TlsListenConfig, UpstreamConfig,
 };
 
 /// Immutable, content-addressed, signed policy bundle manifest (platform-independent).
@@ -237,6 +238,7 @@ mod tests {
             rate_limits: vec![],
             hot_key_sync: HotKeySyncConfigSection::default(),
             overload_auto_enabled: true,
+            semantic: SemanticConfigSection::default(),
             routes: vec![
                 RouteConfig {
                     id: "root".to_string(),
@@ -246,6 +248,10 @@ mod tests {
                     compat_profile: CompatProfile::Balanced,
                     backend_profile: BackendProfile::NginxGo,
                     sticky_cookie: None,
+                    failure_policy: hxwaf_core::FailurePolicy::FailOpen,
+                    semantic_mode: None,
+                    paranoia_level: None,
+                    max_body_inspect_bytes: None,
                     upstreams: vec![UpstreamConfig {
                         addr: "127.0.0.1:9001".to_string(),
                         tls: false,
@@ -263,6 +269,10 @@ mod tests {
                     compat_profile: CompatProfile::LegacyCompat,
                     backend_profile: BackendProfile::TomcatSpring,
                     sticky_cookie: Some("JSESSIONID".to_string()),
+                    failure_policy: hxwaf_core::FailurePolicy::FailOpen,
+                    semantic_mode: None,
+                    paranoia_level: None,
+                    max_body_inspect_bytes: None,
                     upstreams: vec![UpstreamConfig {
                         addr: "127.0.0.1:9002".to_string(),
                         tls: false,
@@ -369,6 +379,10 @@ mod tests {
             compat_profile: CompatProfile::Balanced,
             backend_profile: BackendProfile::NginxGo,
             sticky_cookie: None,
+            failure_policy: hxwaf_core::FailurePolicy::FailOpen,
+            semantic_mode: None,
+            paranoia_level: None,
+            max_body_inspect_bytes: None,
             upstreams: vec![UpstreamConfig {
                 addr: "127.0.0.1:9001".to_string(),
                 tls: false,
@@ -395,6 +409,7 @@ mod tests {
             rate_limits: vec![],
             hot_key_sync: HotKeySyncConfigSection::default(),
             overload_auto_enabled: true,
+            semantic: SemanticConfigSection::default(),
             routes: vec![base_route],
         };
 
@@ -476,5 +491,32 @@ mod tests {
             ..sample_rl
         }];
         assert!(bad_prefix_rl.validate().is_err());
+
+        // v0.4 semantic config validation checks.
+        let mut sem_cfg = bad_prefix_rl;
+        sem_cfg.rate_limits.clear();
+        sem_cfg.semantic = SemanticConfigSection {
+            enabled: true,
+            mode: SemanticModeConfig::Enforce,
+            paranoia_level: 5,
+            ..SemanticConfigSection::default()
+        };
+        assert!(sem_cfg.validate().is_err());
+
+        sem_cfg.semantic.paranoia_level = 2;
+        sem_cfg.semantic.exemptions = vec![SemanticExemptionConfig {
+            id: "ex-1".to_string(),
+            route_id: Some("missing-route".to_string()),
+            path_prefix: Some("/api".to_string()),
+            field_pattern: "body.json.rich_text*".to_string(),
+            detectors: vec!["xss".to_string()],
+        }];
+        assert!(sem_cfg.validate().is_err());
+
+        sem_cfg.semantic.exemptions[0].route_id = Some("api".to_string());
+        assert!(sem_cfg.validate().is_ok());
+
+        sem_cfg.routes[0].paranoia_level = Some(0);
+        assert!(sem_cfg.validate().is_err());
     }
 }

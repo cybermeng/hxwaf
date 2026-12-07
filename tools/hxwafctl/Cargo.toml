@@ -9,3 +9,4 @@ clap.workspace = true
 serde_json.workspace = true
 hxwaf-bundle = { path = "../../crates/hxwaf-bundle" }
 hxwaf-dsl = { path = "../../crates/hxwaf-dsl" }
+hxwaf-telemetry = { path = "../../crates/hxwaf-telemetry" }

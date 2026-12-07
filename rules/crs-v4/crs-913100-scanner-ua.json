@@ -1,0 +1,23 @@
+{
+  "id": "crs-913100-scanner-ua",
+  "version": 1,
+  "phase": "P2RequestHeaders",
+  "expr": "http.user_agent matches \"(?i)(sqlmap|nikto|nessus|acunetix|masscan|nuclei|gobuster|dirbuster|wpscan)\"",
+  "action": "block",
+  "score": 8,
+  "paranoia": 1,
+  "mode": "shadow",
+  "owner": "owasp-crs-v4",
+  "canary_percent": 100,
+  "priority": 30,
+  "scope": {},
+  "tests": {
+    "positive": [
+      "{\"uri\":\"/\",\"headers\":{\"User-Agent\":\"sqlmap/1.8\"}}",
+      "{\"uri\":\"/\",\"headers\":{\"User-Agent\":\"Mozilla/5.0 Nuclei/3.1\"}}"
+    ],
+    "negative": [
+      "{\"uri\":\"/\",\"headers\":{\"User-Agent\":\"Mozilla/5.0\"}}"
+    ]
+  }
+}

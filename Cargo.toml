@@ -11,6 +11,7 @@ members = [
     "crates/hxwaf-telemetry",
     "crates/hxwaf-bundle",
     "crates/hxwaf-proxy",
+    "tools/hxwaf-migrate",
     "tools/hxwaf-replay",
     "tools/hxwaf-rule-test",
     "tools/hxwafctl",
@@ -18,7 +19,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.3.0-dev"
+version = "0.4.0-dev"
 edition = "2021"
 license = "Apache-2.0"
 

@@ -58,6 +58,22 @@ hot_block_ttl_ms = 3000
 # shared_secret_env = "HXWAF_HOTKEY_SECRET" # >= 32 bytes required when enabled (or shared_secret)
 # node_id = "edge-node-01"
 
+# v0.4 semantic SQLi/XSS/CMDi inspection, bounded normalization & exemptions:
+[semantic]
+enabled = true
+mode = "shadow"
+paranoia_level = 1
+anomaly_threshold = 10
+max_body_inspect_bytes = 131072
+max_panics_before_trip = 3
+
+# [[semantic.exemptions]]
+# id = "rich-text-editor"
+# route_id = "api-core"
+# path_prefix = "/v1/articles"
+# field_pattern = "body.json.content*"
+# detectors = ["xss"]
+
 [[trusted_hops]]
 vendor = "cdn-primary"
 cidrs = ["10.10.0.0/16"]
@@ -80,6 +96,9 @@ path_prefix = "/"
 require_cdn_origin = true
 compat_profile = "Balanced"
 backend_profile = "NginxGo"
+failure_policy = "FailOpen"
+# semantic_mode = "enforce"
+# paranoia_level = 1
 
   [[routes.upstreams]]
   addr = "127.0.0.1:18080"

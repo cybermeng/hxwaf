@@ -47,16 +47,21 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - run: cargo test -p hxwaf-normalize --test differential_http
       - run: cargo run -p hxwaf-rule-test -- rules/examples
       - run: cargo run -p hxwaf-rule-test -- rules/managed
+      - run: cargo run -p hxwaf-rule-test -- rules/crs-v4
       - run: cargo run -p hxwaf-proxy -- --detect-profile
       - run: cargo run -p hxwaf-proxy -- --check-config deploy/config/hxwaf.example.toml
+      - run: cargo run -p hxwaf-proxy -- --check-config deploy/local-dev/hxwaf.local.toml
       - name: Verify hxwafctl bundle keygen, sign, and verify
         run: |
           mkdir -p /tmp/hxwaf-ci-bundle
           cargo run -p hxwafctl -- bundle keygen --out-priv /tmp/hxwaf-ci-bundle/priv.hex --out-pub /tmp/hxwaf-ci-bundle/pub.hex
           cargo run -p hxwafctl -- bundle sign --rules-dir rules/examples --version 1 --priv-key /tmp/hxwaf-ci-bundle/priv.hex --out /tmp/hxwaf-ci-bundle/bundle.json
           cargo run -p hxwafctl -- bundle verify --bundle /tmp/hxwaf-ci-bundle/bundle.json --pub-key /tmp/hxwaf-ci-bundle/pub.hex
+          cargo run -p hxwafctl -- bundle sign --rules-dir rules/crs-v4 --version 2 --priv-key /tmp/hxwaf-ci-bundle/priv.hex --out /tmp/hxwaf-ci-bundle/crs-bundle.json
+          cargo run -p hxwafctl -- bundle verify --bundle /tmp/hxwaf-ci-bundle/crs-bundle.json --pub-key /tmp/hxwaf-ci-bundle/pub.hex --current-version 1
 
   go-check:
     runs-on: ubuntu-latest

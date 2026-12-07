@@ -1,0 +1,16 @@
+[package]
+name = "hxwaf-migrate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+hxwaf-bundle = { path = "../../crates/hxwaf-bundle" }
+hxwaf-config = { path = "../../crates/hxwaf-config" }
+hxwaf-core = { path = "../../crates/hxwaf-core" }
+hxwaf-dsl = { path = "../../crates/hxwaf-dsl" }
+hxwaf-engine = { path = "../../crates/hxwaf-engine" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -9,9 +10,10 @@ use hxwaf_bundle::{generate_ed25519_keypair, sign_bundle, PolicyPayload};
 use hxwaf_config::{
     HotKeySyncConfigSection, OriginCloakingConfig, PolicySyncConfig, ProxyConfig,
     RateLimitDimensionConfig, RateLimitModeConfig, RateLimitRuleConfigEntry, RouteConfig,
-    TrustedHopProfile, UpstreamConfig,
+    SemanticConfigSection, SemanticExemptionConfig, SemanticModeConfig, TrustedHopProfile,
+    UpstreamConfig,
 };
-use hxwaf_core::{BackendProfile, CompatProfile, OverloadLevel, PipelinePhase};
+use hxwaf_core::{BackendProfile, CompatProfile, FailurePolicy, OverloadLevel, PipelinePhase};
 use hxwaf_dsl::{RuleMode, RuleScope, RuleSpec, RuleTestCases};
 use hxwaf_proxy::{AdminBackgroundService, HxwafProxy, SharedState};
 use pingora::prelude::*;
@@ -22,25 +24,68 @@ fn pick_free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-fn spawn_mock_upstream(addr: String) {
+#[derive(Default)]
+struct UpstreamStats {
+    body_payloads: Mutex<Vec<Vec<u8>>>,
+    total_body_bytes: AtomicUsize,
+}
+
+fn spawn_mock_upstream(addr: String) -> Arc<UpstreamStats> {
+    let stats = Arc::new(UpstreamStats::default());
+    let stats_bg = Arc::clone(&stats);
     let listener = TcpListener::bind(&addr).expect("bind mock upstream");
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            thread::spawn(move || handle_mock_upstream(stream));
+            let st = Arc::clone(&stats_bg);
+            thread::spawn(move || handle_mock_upstream(stream, st));
         }
     });
+    stats
 }
 
-fn handle_mock_upstream(mut stream: TcpStream) {
-    let mut buf = [0u8; 8192];
-    let Ok(n) = stream.read(&mut buf) else {
-        return;
-    };
-    if n == 0 {
-        return;
+fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let crlf = raw[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let size_hex = std::str::from_utf8(&raw[pos..pos + crlf]).ok()?.trim();
+        let size_str = size_hex.split(';').next().unwrap_or(size_hex).trim();
+        let size = usize::from_str_radix(size_str, 16).ok()?;
+        pos += crlf + 2;
+        if size == 0 {
+            if raw.len() >= pos + 2 {
+                return Some(out);
+            }
+            return None;
+        }
+        if raw.len() < pos + size + 2 {
+            return None;
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        pos += size + 2;
     }
-    let raw = String::from_utf8_lossy(&buf[..n]);
-    let mut lines = raw.split("\r\n");
+}
+
+fn handle_mock_upstream(mut stream: TcpStream, stats: Arc<UpstreamStats>) {
+    let mut raw_buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let Ok(n) = stream.read(&mut tmp) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        raw_buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = raw_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if raw_buf.len() > 64 * 1024 {
+            return;
+        }
+    };
+    let head = String::from_utf8_lossy(&raw_buf[..header_end - 4]).into_owned();
+    let mut lines = head.split("\r\n");
     let req_line = lines.next().unwrap_or("");
     let path = req_line.split_whitespace().nth(1).unwrap_or("/");
 
@@ -68,9 +113,66 @@ fn handle_mock_upstream(mut stream: TcpStream) {
             hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
+
+    let is_chunked = hdrs
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let content_len = hdrs
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let body_bytes: Vec<u8> = if is_chunked {
+        loop {
+            if let Some(decoded) = decode_chunked_body(&raw_buf[header_end..]) {
+                break decoded;
+            }
+            let Ok(n) = stream.read(&mut tmp) else {
+                return;
+            };
+            if n == 0 {
+                let partial = &raw_buf[header_end..];
+                if !partial.is_empty() {
+                    stats
+                        .total_body_bytes
+                        .fetch_add(partial.len(), Ordering::Relaxed);
+                    stats.body_payloads.lock().unwrap().push(partial.to_vec());
+                }
+                return;
+            }
+            raw_buf.extend_from_slice(&tmp[..n]);
+        }
+    } else {
+        while raw_buf.len() < header_end + content_len {
+            let Ok(n) = stream.read(&mut tmp) else {
+                break;
+            };
+            if n == 0 {
+                let partial = &raw_buf[header_end..];
+                if !partial.is_empty() {
+                    stats
+                        .total_body_bytes
+                        .fetch_add(partial.len(), Ordering::Relaxed);
+                    stats.body_payloads.lock().unwrap().push(partial.to_vec());
+                }
+                return;
+            }
+            raw_buf.extend_from_slice(&tmp[..n]);
+        }
+        raw_buf[header_end..header_end + content_len].to_vec()
+    };
+
+    if !body_bytes.is_empty() {
+        stats
+            .total_body_bytes
+            .fetch_add(body_bytes.len(), Ordering::Relaxed);
+        stats.body_payloads.lock().unwrap().push(body_bytes.clone());
+    }
+
     let body = serde_json::json!({
         "path": path,
         "headers": hdrs,
+        "body_len": body_bytes.len(),
     })
     .to_string();
     let resp = format!(
@@ -177,7 +279,7 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
     let v1_env = sign_bundle(1, 1, "0.2.0", &v1_payload, &priv_hex).unwrap();
     std::fs::write(&bundle_file, serde_json::to_vec_pretty(&v1_env).unwrap()).unwrap();
 
-    spawn_mock_upstream(upstream_addr.clone());
+    let upstream_stats = spawn_mock_upstream(upstream_addr.clone());
 
     let cfg = ProxyConfig {
         listen: proxy_addr.clone(),
@@ -235,6 +337,30 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
         }],
         hot_key_sync: HotKeySyncConfigSection::default(),
         overload_auto_enabled: false,
+        semantic: SemanticConfigSection {
+            enabled: true,
+            mode: SemanticModeConfig::Enforce,
+            paranoia_level: 1,
+            anomaly_threshold: 8,
+            max_body_inspect_bytes: 2048,
+            max_panics_before_trip: 3,
+            exemptions: vec![
+                SemanticExemptionConfig {
+                    id: "exempt-query-note".to_string(),
+                    route_id: Some("open-balanced".to_string()),
+                    path_prefix: Some("/v1".to_string()),
+                    field_pattern: "query.exempt_note".to_string(),
+                    detectors: vec![],
+                },
+                SemanticExemptionConfig {
+                    id: "exempt-json-richtext".to_string(),
+                    route_id: Some("open-balanced".to_string()),
+                    path_prefix: Some("/v1".to_string()),
+                    field_pattern: "body.json.rich_text*".to_string(),
+                    detectors: vec!["xss".to_string()],
+                },
+            ],
+        },
         routes: vec![
             RouteConfig {
                 id: "open-strict".to_string(),
@@ -244,6 +370,10 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
                 compat_profile: CompatProfile::Strict,
                 backend_profile: BackendProfile::NginxGo,
                 sticky_cookie: None,
+                failure_policy: FailurePolicy::FailOpen,
+                semantic_mode: None,
+                paranoia_level: None,
+                max_body_inspect_bytes: None,
                 upstreams: vec![UpstreamConfig {
                     addr: upstream_addr.clone(),
                     tls: false,
@@ -261,6 +391,10 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
                 compat_profile: CompatProfile::Balanced,
                 backend_profile: BackendProfile::NginxGo,
                 sticky_cookie: None,
+                failure_policy: FailurePolicy::FailOpen,
+                semantic_mode: None,
+                paranoia_level: None,
+                max_body_inspect_bytes: None,
                 upstreams: vec![UpstreamConfig {
                     addr: upstream_addr.clone(),
                     tls: false,
@@ -278,6 +412,31 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
                 compat_profile: CompatProfile::Balanced,
                 backend_profile: BackendProfile::NginxGo,
                 sticky_cookie: None,
+                failure_policy: FailurePolicy::FailOpen,
+                semantic_mode: None,
+                paranoia_level: None,
+                max_body_inspect_bytes: None,
+                upstreams: vec![UpstreamConfig {
+                    addr: upstream_addr.clone(),
+                    tls: false,
+                    sni: None,
+                    connect_timeout_ms: 1000,
+                    read_timeout_ms: 5000,
+                    idle_timeout_ms: 30000,
+                }],
+            },
+            RouteConfig {
+                id: "fail-closed-secure".to_string(),
+                host: "secure.example.com".to_string(),
+                path_prefix: "/".to_string(),
+                require_cdn_origin: false,
+                compat_profile: CompatProfile::Balanced,
+                backend_profile: BackendProfile::NginxGo,
+                sticky_cookie: None,
+                failure_policy: FailurePolicy::FailClosed,
+                semantic_mode: Some(SemanticModeConfig::Enforce),
+                paranoia_level: None,
+                max_body_inspect_bytes: None,
                 upstreams: vec![UpstreamConfig {
                     addr: upstream_addr,
                     tls: false,
@@ -639,6 +798,198 @@ fn v01_end_to_end_proxy_cloaking_cdn_xff_compat_sse_and_admin() {
         "GET /v1/echo HTTP/1.1\r\nHost: api.example.com\r\nX-Debug-Bypass: true\r\nConnection: close\r\n\r\n",
     );
     assert_eq!(st, 403);
+
+    // 14. v0.4 Semantic detection: P2 query SQLi/XSS, P3 JSON body SQLi, benign prose pass, exemptions & body truncation.
+    let (st, _, sem_q_body) = send_http_request(
+        &proxy_addr,
+        "GET /v1/echo?id=1%27%20OR%201=1-- HTTP/1.1\r\nHost: api.example.com\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st, 403);
+    assert!(sem_q_body.contains("semantic_blocked:"));
+
+    let (st, _, _) = send_http_request(
+        &proxy_addr,
+        "GET /v1/echo?q=%3Csvg%20onload=alert(1)%3E HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st, 403);
+
+    let (st, _, _) = send_http_request(
+        &proxy_addr,
+        "GET /v1/echo?q=select+your+option+and+union+with+team HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+
+    let sqli_json = r#"{"user":"admin' OR 1=1--"}"#;
+    let (st, _, sem_b_body) = send_http_request(
+        &proxy_addr,
+        &format!(
+            "POST /v1/echo HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sqli_json.len(),
+            sqli_json
+        ),
+    );
+    assert_eq!(st, 403);
+    assert!(sem_b_body.contains("semantic_body_blocked:"));
+
+    let benign_json = r#"{"user":"alice","note":"1 < 2"}"#;
+    let (st, _, _) = send_http_request(
+        &proxy_addr,
+        &format!(
+            "POST /v1/echo HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            benign_json.len(),
+            benign_json
+        ),
+    );
+    assert_eq!(st, 200);
+
+    // Exemptions: query.exempt_note & body.json.rich_text* bypass expected detectors.
+    let (st, _, _) = send_http_request(
+        &proxy_addr,
+        "GET /v1/echo?exempt_note=%3Cscript%3Ealert(1)%3C/script%3E HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+
+    let exempt_json = r#"{"rich_text":"<svg onload=alert(1)>"}"#;
+    let (st, _, _) = send_http_request(
+        &proxy_addr,
+        &format!(
+            "POST /v1/echo HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            exempt_json.len(),
+            exempt_json
+        ),
+    );
+    assert_eq!(st, 200);
+
+    // Oversized benign JSON (> 2048 bytes) triggers truncation and increments metric cleanly.
+    let large_json = format!(r#"{{"bio":"{}"}}"#, "a".repeat(3000));
+    let (st, _, _) = send_http_request(
+        &proxy_addr,
+        &format!(
+            "POST /v1/echo HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            large_json.len(),
+            large_json
+        ),
+    );
+    assert_eq!(st, 200);
+
+    let (st, _, sem_metrics) = send_http_request(
+        &admin_addr,
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert!(sem_metrics.contains("hxwaf_semantic_body_truncated_total 1"));
+    assert!(sem_metrics.contains("hxwaf_semantic_blocks_total 3"));
+    assert!(sem_metrics.contains("phase=\"p2_semantic\""));
+
+    // 15. Security hardening regressions: chunked body withholding (zero leak on block, intact on pass),
+    // duplicate Content-Type (400), Content-Encoding: gzip (415), Mode E /authz JSON POST block, and FailClosed truncated body (403).
+    {
+        let mut s = TcpStream::connect(&proxy_addr).expect("connect proxy for chunked block");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let head = "POST /v1/echo HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let c1 = br#"{"user":"CHUNKED_LEAK_MARKER"#;
+        let c2 = br#"' OR 1=1--"}"#;
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(format!("{:x}\r\n", c1.len()).as_bytes())
+            .unwrap();
+        s.write_all(c1).unwrap();
+        s.write_all(b"\r\n").unwrap();
+        s.flush().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        s.write_all(format!("{:x}\r\n", c2.len()).as_bytes())
+            .unwrap();
+        s.write_all(c2).unwrap();
+        s.write_all(b"\r\n0\r\n\r\n").unwrap();
+        s.flush().unwrap();
+        let mut resp = Vec::new();
+        let _ = s.read_to_end(&mut resp);
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 403"),
+            "expected 403 for chunked SQLi, got {resp_str}"
+        );
+    }
+    thread::sleep(Duration::from_millis(25));
+    {
+        let payloads = upstream_stats.body_payloads.lock().unwrap();
+        assert!(
+            !payloads
+                .iter()
+                .any(|p| String::from_utf8_lossy(p).contains("CHUNKED_LEAK_MARKER")),
+            "blocked chunked POST leaked chunk 1 to upstream!"
+        );
+    }
+
+    {
+        let mut s = TcpStream::connect(&proxy_addr).expect("connect proxy for chunked pass");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let head = "POST /v1/echo HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let c1 = br#"{"user":"bob","#;
+        let c2 = br#""note":"hello multi chunk"}"#;
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(format!("{:x}\r\n", c1.len()).as_bytes())
+            .unwrap();
+        s.write_all(c1).unwrap();
+        s.write_all(b"\r\n").unwrap();
+        s.flush().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        s.write_all(format!("{:x}\r\n", c2.len()).as_bytes())
+            .unwrap();
+        s.write_all(c2).unwrap();
+        s.write_all(b"\r\n0\r\n\r\n").unwrap();
+        s.flush().unwrap();
+        let mut resp = Vec::new();
+        let _ = s.read_to_end(&mut resp);
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200"),
+            "expected 200 for benign chunked POST, got {resp_str}"
+        );
+        assert!(
+            resp_str.contains("\"body_len\":41"),
+            "expected intact 41B body at upstream, got {resp_str}"
+        );
+    }
+
+    let (st, _, _) = send_http_request(
+        &proxy_addr,
+        "POST /v1/echo HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/octet-stream\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    );
+    assert_eq!(st, 400);
+
+    let (st, _, _) = send_http_request(
+        &proxy_addr,
+        "POST /v1/echo HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    );
+    assert_eq!(st, 415);
+
+    let authz_sqli = r#"{"user":"admin' OR 1=1--"}"#;
+    let (st, hdrs, body) = send_http_request(
+        &admin_addr,
+        &format!(
+            "POST /authz HTTP/1.1\r\nHost: localhost\r\nX-Original-Host: api.example.com\r\nX-Original-Method: POST\r\nX-Original-URI: /v1/echo\r\nX-Real-IP: 198.51.100.5\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            authz_sqli.len(),
+            authz_sqli
+        ),
+    );
+    assert_eq!(st, 403);
+    assert_eq!(
+        hdrs.get("x-hxwaf-decision").map(String::as_str),
+        Some("block")
+    );
+    assert!(body.contains("semantic_body_blocked:"));
+
+    let fc_large_json = format!(r#"{{"bio":"{}"}}"#, "a".repeat(3000));
+    let (st, _, fc_body) = send_http_request(
+        &proxy_addr,
+        &format!(
+            "POST /v1/echo HTTP/1.1\r\nHost: secure.example.com\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            fc_large_json.len(),
+            fc_large_json
+        ),
+    );
+    assert_eq!(st, 403);
+    assert!(fc_body.contains("semantic:fault:fail_closed"));
 
     // Give background access logger a moment to flush and verify v0.2/v0.3 JSON fields.
     thread::sleep(Duration::from_millis(60));

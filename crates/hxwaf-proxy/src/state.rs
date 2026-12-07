@@ -10,12 +10,15 @@ use hxwaf_bundle::{
     CompiledEmergencyList, EmergencyList, SignedBundleEnvelope, CURRENT_SCHEMA_VERSION,
 };
 use hxwaf_config::{
-    CidrMatcher, HealthState, OriginCloakingEvaluator, ProxyConfig, RouteConfig, TrustedHopTable,
+    CidrMatcher, HealthState, OriginCloakingEvaluator, ProxyConfig, RouteConfig,
+    SemanticModeConfig, TrustedHopTable,
 };
 use hxwaf_core::{
-    detect_runtime_profile, CooperativeBudget, OverloadController, OverloadLevel, RuntimeProfile,
+    detect_runtime_profile, Action, CooperativeBudget, Decision, FailurePolicy, OverloadController,
+    OverloadLevel, RuntimeProfile,
 };
 use hxwaf_dsl::{CompiledPolicySet, EvalContext, PolicyOutcome};
+use hxwaf_engine::{SemanticEngine, SemanticEvaluation, SemanticRequestInput};
 use hxwaf_ratelimit::{HotKeySyncConfig, RateLimitDecision, RateLimiterEngine};
 use hxwaf_telemetry::{AsyncAccessLogger, MetricsRegistry};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -67,6 +70,7 @@ pub struct SharedState {
     pub active_policy: ArcSwap<ActivePolicy>,
     pub emergency_list: ArcSwap<CompiledEmergencyList>,
     pub rate_limiter: Arc<RateLimiterEngine>,
+    pub semantic_engine: Arc<SemanticEngine>,
     pub metrics: Arc<MetricsRegistry>,
     pub access_logger: AsyncAccessLogger,
     pub runtime_profile: RuntimeProfile,
@@ -84,6 +88,7 @@ pub struct SharedState {
 
 impl SharedState {
     pub fn from_config(config: ProxyConfig) -> Result<Arc<Self>, String> {
+        config.validate().map_err(|e| e.to_string())?;
         let trusted_hops =
             TrustedHopTable::compile(&config.trusted_hops).map_err(|e| e.to_string())?;
         let origin_cloaking = OriginCloakingEvaluator::compile(
@@ -126,6 +131,7 @@ impl SharedState {
             )
             .map_err(|e| e.to_string())?,
         );
+        let semantic_engine = Arc::new(SemanticEngine::from_config(&config.semantic));
 
         let runtime_profile = detect_runtime_profile();
         let profile_label = match runtime_profile {
@@ -225,6 +231,7 @@ impl SharedState {
             active_policy: ArcSwap::from_pointee(initial_policy),
             emergency_list: ArcSwap::from_pointee(initial_emergency),
             rate_limiter,
+            semantic_engine,
             metrics,
             access_logger,
             runtime_profile,
@@ -288,6 +295,15 @@ impl SharedState {
     /// Evaluates emergency IP list followed by the lock-free `ArcSwap` admission policy set
     /// under `L0..L3` overload degradation policy.
     pub fn evaluate_admission(&self, ctx: &EvalContext<'_>) -> AdmissionDecision {
+        self.evaluate_admission_with_policy(ctx, FailurePolicy::FailOpen, &mut false)
+    }
+
+    pub fn evaluate_admission_with_policy(
+        &self,
+        ctx: &EvalContext<'_>,
+        failure_policy: FailurePolicy,
+        overload_recorded: &mut bool,
+    ) -> AdmissionDecision {
         let p2_policy_start = Instant::now();
         let now = now_millis();
 
@@ -343,22 +359,35 @@ impl SharedState {
 
         let overload = self.current_overload_level();
         if overload == OverloadLevel::L3Survival {
-            self.metrics
-                .overload_degraded_skips
-                .fetch_add(1, Ordering::Relaxed);
+            if !*overload_recorded {
+                self.metrics
+                    .overload_degraded_skips
+                    .fetch_add(1, Ordering::Relaxed);
+                *overload_recorded = true;
+            }
             self.metrics
                 .p2_policy_latency
                 .observe(p2_policy_start.elapsed());
+            if failure_policy == FailurePolicy::FailClosed {
+                self.metrics.policy_blocks.fetch_add(1, Ordering::Relaxed);
+                return AdmissionDecision::Block {
+                    policy_version,
+                    reason: "overload_fail_closed".to_string(),
+                    matched_rules: vec!["overload:l3_fail_closed".to_string()],
+                    is_emergency: false,
+                };
+            }
             return AdmissionDecision::Pass {
                 policy_version,
                 matched_rules: Vec::new(),
                 shadow_hit: false,
             };
         }
-        if overload != OverloadLevel::L0Normal {
+        if overload != OverloadLevel::L0Normal && !*overload_recorded {
             self.metrics
                 .overload_degraded_skips
                 .fetch_add(1, Ordering::Relaxed);
+            *overload_recorded = true;
         }
 
         let mut budget = CooperativeBudget::new(2000, Duration::from_millis(2), 16);
@@ -397,6 +426,131 @@ impl SharedState {
                 shadow_hit,
             },
         }
+    }
+
+    pub fn should_shed_semantic(
+        &self,
+        mode_override: Option<SemanticModeConfig>,
+        failure_policy: FailurePolicy,
+    ) -> bool {
+        let effective_mode = self.semantic_engine.effective_mode(mode_override);
+        if effective_mode == SemanticModeConfig::Off {
+            return true;
+        }
+        let overload = self.current_overload_level();
+        let shed = overload >= OverloadLevel::L2HeavyDegrade
+            || (overload == OverloadLevel::L1LightDegrade
+                && effective_mode == SemanticModeConfig::Shadow);
+        shed && !(failure_policy == FailurePolicy::FailClosed
+            && effective_mode == SemanticModeConfig::Enforce)
+    }
+
+    pub fn evaluate_semantic_headers(
+        &self,
+        input: &SemanticRequestInput<'_>,
+    ) -> Option<SemanticEvaluation> {
+        self.evaluate_semantic_internal(input, false, &mut false, &mut false)
+    }
+
+    pub fn evaluate_semantic_body(
+        &self,
+        input: &SemanticRequestInput<'_>,
+    ) -> Option<SemanticEvaluation> {
+        self.evaluate_semantic_internal(input, true, &mut false, &mut false)
+    }
+
+    pub fn evaluate_semantic_with_flags(
+        &self,
+        input: &SemanticRequestInput<'_>,
+        is_body: bool,
+        overload_recorded: &mut bool,
+        shadow_recorded: &mut bool,
+    ) -> Option<SemanticEvaluation> {
+        self.evaluate_semantic_internal(input, is_body, overload_recorded, shadow_recorded)
+    }
+
+    fn evaluate_semantic_internal(
+        &self,
+        input: &SemanticRequestInput<'_>,
+        is_body: bool,
+        overload_recorded: &mut bool,
+        shadow_recorded: &mut bool,
+    ) -> Option<SemanticEvaluation> {
+        if !self
+            .semantic_engine
+            .is_enabled_for_route(input.mode_override)
+        {
+            return None;
+        }
+
+        let overload = self.current_overload_level();
+        let effective_mode = self.semantic_engine.effective_mode(input.mode_override);
+        if overload >= OverloadLevel::L2HeavyDegrade
+            || (overload == OverloadLevel::L1LightDegrade
+                && effective_mode == SemanticModeConfig::Shadow)
+        {
+            if !*overload_recorded {
+                self.metrics
+                    .overload_degraded_skips
+                    .fetch_add(1, Ordering::Relaxed);
+                *overload_recorded = true;
+            }
+            if input.failure_policy == FailurePolicy::FailClosed
+                && effective_mode == SemanticModeConfig::Enforce
+            {
+                self.metrics.semantic_blocks.fetch_add(1, Ordering::Relaxed);
+                return Some(SemanticEvaluation {
+                    decision: Decision {
+                        action: Action::Block,
+                        total_score: 0,
+                        shadow_only: false,
+                        reason: "semantic_overload_fail_closed".to_string(),
+                    },
+                    signals: Vec::new(),
+                    matched_sources: vec!["semantic:overload:fail_closed".to_string()],
+                    exempted_fields: Vec::new(),
+                    body_truncated: input.body_truncated,
+                    paranoia_level: input
+                        .paranoia_override
+                        .unwrap_or_else(|| self.semantic_engine.paranoia_level()),
+                    detector_tripped: false,
+                });
+            }
+            return None;
+        }
+
+        let start = Instant::now();
+        let mut budget = CooperativeBudget::new(4000, Duration::from_millis(2), 16);
+        let eval = self.semantic_engine.inspect(input, &mut budget);
+        if is_body {
+            self.metrics.p3_body_latency.observe(start.elapsed());
+        } else {
+            self.metrics.p2_semantic_latency.observe(start.elapsed());
+        }
+
+        if eval.body_truncated {
+            self.metrics
+                .semantic_body_truncated
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if eval.detector_tripped {
+            self.metrics
+                .semantic_detector_trips
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if eval.decision.action == Action::Block {
+            if eval.decision.shadow_only {
+                if !*shadow_recorded {
+                    self.metrics
+                        .semantic_shadow_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                    *shadow_recorded = true;
+                }
+            } else {
+                self.metrics.semantic_blocks.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Some(eval)
     }
 
     /// Atomically verifies, self-checks, compiles, swaps (`ArcSwap`), and persists an incoming policy bundle.

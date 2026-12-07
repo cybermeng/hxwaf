@@ -1,0 +1,22 @@
+{
+  "id": "crs-941100-xss-injection",
+  "version": 1,
+  "phase": "P2RequestHeaders",
+  "expr": "any(http.request.args.values[*] matches \"(?i)(<\\\\s*(script|svg|iframe|object)[^>]*>|javascript:|on(error|load|mouseover|focus)\\\\s*=)\")",
+  "action": "block",
+  "score": 9,
+  "paranoia": 1,
+  "mode": "shadow",
+  "owner": "owasp-crs-v4",
+  "canary_percent": 100,
+  "priority": 34,
+  "scope": {},
+  "tests": {
+    "positive": [
+      "q=<svg onload=alert(1)>"
+    ],
+    "negative": [
+      "title=JavaScript handbook"
+    ]
+  }
+}

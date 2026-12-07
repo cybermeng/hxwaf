@@ -23,12 +23,12 @@ assert_contains_icase() {
   fi
 }
 
-echo "[1/14] Checking /livez and /readyz..."
+echo "[1/15] Checking /livez and /readyz..."
 livez_code="$(curl -s -o /dev/null -w '%{http_code}' "${ADMIN_URL}/livez")"
 readyz_code="$(curl -s -o /dev/null -w '%{http_code}' "${ADMIN_URL}/readyz")"
 [[ "${livez_code}" == "200" && "${readyz_code}" == "200" ]]
 
-echo "[2/14] Checking HTTP proxy forwarding, right-to-left XFF & internal header stripping..."
+echo "[2/15] Checking HTTP proxy forwarding, right-to-left XFF & internal header stripping..."
 resp_http="$(curl -sS -i -H "Host: api.example.com" \
   -H "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" \
   -H "X-CDN-B-IP: 9.9.9.9" \
@@ -119,7 +119,7 @@ ban_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: api.example.com" -H
 [[ "${ban_code}" == "403" ]]
 "${HXWAFCTL_BIN}" emergency-clear --admin "${ADMIN_URL}" >/dev/null
 
-echo "[11/14] Checking Prometheus /metrics..."
+echo "[11/15] Checking Prometheus /metrics..."
 metrics_body="$(curl -sS "${ADMIN_URL}/metrics")"
 assert_contains_icase "${metrics_body}" "hxwaf_origin_cloaking_blocked_total 1" "metrics-cloaking"
 assert_contains_icase "${metrics_body}" "hxwaf_framing_rejected_total 1" "metrics-framing"
@@ -130,7 +130,7 @@ assert_contains_icase "${metrics_body}" "hxwaf_policy_blocks_total" "metrics-pol
 assert_contains_icase "${metrics_body}" "hxwaf_policy_shadow_hits_total" "metrics-policy-shadow"
 assert_contains_icase "${metrics_body}" "hxwaf_emergency_blocks_total 1" "metrics-emergency-blocks"
 
-echo "[12/14] Checking v0.3 GCRA rate limit (429 + Retry-After) & L3 overload degradation..."
+echo "[12/15] Checking v0.3 GCRA rate limit (429 + Retry-After) & L3 overload degradation..."
 curl -s -o /dev/null -H "Host: api.example.com" -H "X-Forwarded-For: 198.51.100.240, 127.0.0.1" "${HTTP_URL}/rl-smoke"
 curl -s -o /dev/null -H "Host: api.example.com" -H "X-Forwarded-For: 198.51.100.240, 127.0.0.1" "${HTTP_URL}/rl-smoke"
 rl_resp="$(curl -sS -i -H "Host: api.example.com" -H "X-Forwarded-For: 198.51.100.240, 127.0.0.1" "${HTTP_URL}/rl-smoke")"
@@ -143,17 +143,34 @@ l3_pass_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: api.example.com
 [[ "${l3_pass_code}" == "200" ]]
 "${HXWAFCTL_BIN}" overload --admin "${ADMIN_URL}" --cpu-pct 50 >/dev/null
 
-echo "[13/14] Checking graceful /admin/drain readiness toggle via hxwafctl..."
+echo "[13/15] Checking graceful /admin/drain readiness toggle via hxwafctl..."
 "${HXWAFCTL_BIN}" drain --admin "${ADMIN_URL}" --enable >/dev/null
 drain_ready_code="$(curl -s -o /dev/null -w '%{http_code}' "${ADMIN_URL}/readyz")"
 drain_live_code="$(curl -s -o /dev/null -w '%{http_code}' "${ADMIN_URL}/livez")"
 [[ "${drain_ready_code}" == "503" && "${drain_live_code}" == "200" ]]
 "${HXWAFCTL_BIN}" drain --admin "${ADMIN_URL}" --disable >/dev/null
 
-echo "[14/14] Checking live Fail-Open Kill Switch via hxwafctl..."
+echo "[14/15] Checking live Fail-Open Kill Switch via hxwafctl..."
 "${HXWAFCTL_BIN}" killswitch --admin "${ADMIN_URL}" --enable >/dev/null
 fo_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: cloaked.example.com" "${HTTP_URL}/secret")"
 [[ "${fo_code}" == "200" ]]
 "${HXWAFCTL_BIN}" killswitch --admin "${ADMIN_URL}" --disable >/dev/null
 
-echo "ALL 14 v0.3 SMOKE CHECKS PASSED!"
+echo "[15/15] Checking v0.4 semantic query/JSON SQLi & XSS detection, exemptions & benign passthrough..."
+sem_sqli_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: api.example.com" "${HTTP_URL}/v1/echo?id=1%27%20OR%201=1--")"
+[[ "${sem_sqli_code}" == "403" ]]
+sem_xss_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: api.example.com" "${HTTP_URL}/v1/echo?q=%3Csvg%20onload=alert(1)%3E")"
+[[ "${sem_xss_code}" == "403" ]]
+sem_json_sqli_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: api.example.com" -H "Content-Type: application/json" -d '{"user":"admin'\'' OR 1=1--"}' "${HTTP_URL}/v1/echo")"
+[[ "${sem_json_sqli_code}" == "403" ]]
+sem_benign_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: api.example.com" "${HTTP_URL}/v1/echo?q=select+your+option+and+union+with+team")"
+[[ "${sem_benign_code}" == "200" ]]
+sem_exempt_code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: api.example.com" -H "Content-Type: application/json" -d '{"rich_text":"<svg onload=alert(1)>"}' "${HTTP_URL}/v1/echo")"
+[[ "${sem_exempt_code}" == "200" ]]
+
+sem_metrics_body="$(curl -sS "${ADMIN_URL}/metrics")"
+assert_contains_icase "${sem_metrics_body}" "hxwaf_semantic_blocks_total 3" "metrics-semantic-blocks"
+assert_contains_icase "${sem_metrics_body}" 'phase="p2_semantic"' "metrics-p2-semantic"
+assert_contains_icase "${sem_metrics_body}" 'phase="p3_body"' "metrics-p3-body"
+
+echo "ALL 15 v0.4 SMOKE CHECKS PASSED!"

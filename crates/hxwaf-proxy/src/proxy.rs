@@ -5,9 +5,14 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use hxwaf_config::{sni_hostname, UpstreamConfig};
+use hxwaf_config::{sni_hostname, SemanticModeConfig, UpstreamConfig};
+use hxwaf_core::{Action, BackendProfile, CompatProfile, FailurePolicy};
 use hxwaf_dsl::EvalContext;
-use hxwaf_normalize::{is_untrusted_internal_header, validate_header_limits, validate_headers};
+use hxwaf_engine::SemanticRequestInput;
+use hxwaf_normalize::{
+    is_inspectable_content_type, is_untrusted_internal_header, validate_header_limits,
+    validate_headers,
+};
 use hxwaf_ratelimit::RateLimitDecision;
 use hxwaf_telemetry::AccessLogRecord;
 use pingora::http::{RequestHeader, ResponseHeader};
@@ -39,6 +44,21 @@ pub struct RequestCtx {
     pub is_sse: bool,
     pub policy_version: u64,
     pub matched_rules: Vec<String>,
+    pub backend_profile: BackendProfile,
+    pub compat_profile: CompatProfile,
+    pub failure_policy: FailurePolicy,
+    pub semantic_mode: Option<SemanticModeConfig>,
+    pub paranoia_level: Option<u8>,
+    pub max_body_inspect_bytes: usize,
+    pub content_type: String,
+    pub json_mode: bool,
+    pub allow_bypass: bool,
+    pub body_inspect_buf: Vec<u8>,
+    pub body_truncated: bool,
+    pub body_inspected: bool,
+    pub semantic_score: u32,
+    pub overload_skip_recorded: bool,
+    pub semantic_shadow_recorded: bool,
 }
 
 impl HxwafProxy {
@@ -186,6 +206,21 @@ impl ProxyHttp for HxwafProxy {
             is_sse: false,
             policy_version: 0,
             matched_rules: Vec::new(),
+            backend_profile: BackendProfile::NginxGo,
+            compat_profile: CompatProfile::Balanced,
+            failure_policy: FailurePolicy::FailOpen,
+            semantic_mode: None,
+            paranoia_level: None,
+            max_body_inspect_bytes: 128 * 1024,
+            content_type: String::new(),
+            json_mode: false,
+            allow_bypass: false,
+            body_inspect_buf: Vec::new(),
+            body_truncated: false,
+            body_inspected: false,
+            semantic_score: 0,
+            overload_skip_recorded: false,
+            semantic_shadow_recorded: false,
         }
     }
 
@@ -206,12 +241,7 @@ impl ProxyHttp for HxwafProxy {
 
         let json_mode = prefers_json(req);
 
-        let Some(route) = self
-            .state
-            .config
-            .resolve_route(&ctx.host, &ctx.path)
-            .cloned()
-        else {
+        let Some(route) = self.state.config.resolve_route(&ctx.host, &ctx.path) else {
             ctx.action = "block";
             ctx.reason = "route_not_found".to_string();
             send_early_response(session, 404, &ctx.request_id, json_mode, "route_not_found")
@@ -219,6 +249,25 @@ impl ProxyHttp for HxwafProxy {
             return Ok(true);
         };
         ctx.route_id = Some(route.id.clone());
+        ctx.backend_profile = route.backend_profile;
+        ctx.compat_profile = route.compat_profile;
+        ctx.failure_policy = route.failure_policy;
+        ctx.semantic_mode = route.semantic_mode;
+        ctx.paranoia_level = route.paranoia_level;
+        ctx.max_body_inspect_bytes = route
+            .max_body_inspect_bytes
+            .unwrap_or(self.state.config.semantic.max_body_inspect_bytes)
+            .max(1024);
+        ctx.content_type = req
+            .headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        ctx.json_mode = json_mode;
+
+        let sticky_cookie_name = route.sticky_cookie.clone();
+        let require_cdn_origin = route.require_cdn_origin;
 
         let header_pairs: Vec<(String, String)> = req
             .headers
@@ -242,14 +291,14 @@ impl ProxyHttp for HxwafProxy {
         ctx.client_ip = resolution.client_ip.to_string();
         ctx.cdn_vendor = resolution.cdn_vendor.clone();
 
-        if let Some(cookie_name) = route.sticky_cookie.as_deref() {
+        if let Some(cookie_name) = sticky_cookie_name.as_deref() {
             ctx.sticky_key =
                 extract_cookie_value(req, cookie_name).or_else(|| Some(ctx.client_ip.clone()));
         }
 
         let upstream_idx = self
             .state
-            .select_upstream_index(&route, ctx.sticky_key.as_deref());
+            .select_upstream_index(route, ctx.sticky_key.as_deref());
         ctx.upstream = route.upstreams.get(upstream_idx).cloned();
 
         if self.state.is_fail_open() {
@@ -263,7 +312,7 @@ impl ProxyHttp for HxwafProxy {
             return Ok(false);
         }
 
-        if route.require_cdn_origin
+        if require_cdn_origin
             && self.state.config.origin_cloaking.enabled
             && !self.state.origin_cloaking.is_allowed(peer_ip)
         {
@@ -288,7 +337,7 @@ impl ProxyHttp for HxwafProxy {
             return Ok(true);
         }
 
-        if let Err(err) = validate_headers(&header_refs, route.compat_profile)
+        if let Err(err) = validate_headers(&header_refs, ctx.compat_profile)
             .and_then(|()| validate_header_limits(&header_refs, self.state.config.max_header_bytes))
         {
             ctx.action = "block";
@@ -310,6 +359,39 @@ impl ProxyHttp for HxwafProxy {
             )
             .await?;
             return Ok(true);
+        }
+
+        let effective_sem_mode = self.state.semantic_engine.effective_mode(ctx.semantic_mode);
+        if effective_sem_mode == SemanticModeConfig::Enforce
+            || ctx.failure_policy == FailurePolicy::FailClosed
+        {
+            if let Some((_, ce_val)) = header_refs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+            {
+                let ce_trimmed = ce_val.trim();
+                if !ce_trimmed.is_empty() && !ce_trimmed.eq_ignore_ascii_case("identity") {
+                    self.state
+                        .metrics
+                        .framing_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.state
+                        .metrics
+                        .p2_headers_latency
+                        .observe(p2_start.elapsed());
+                    send_early_response(
+                        session,
+                        415,
+                        &ctx.request_id,
+                        json_mode,
+                        "unsupported_content_encoding",
+                    )
+                    .await?;
+                    ctx.action = "block";
+                    ctx.reason = "unsupported_content_encoding".to_string();
+                    return Ok(true);
+                }
+            }
         }
 
         self.state
@@ -372,14 +454,20 @@ impl ProxyHttp for HxwafProxy {
             headers: &header_refs,
         };
 
-        match self.state.evaluate_admission(&eval_ctx) {
+        match self.state.evaluate_admission_with_policy(
+            &eval_ctx,
+            ctx.failure_policy,
+            &mut ctx.overload_skip_recorded,
+        ) {
             AdmissionDecision::Allow {
                 policy_version,
                 rule_id,
             } => {
                 ctx.policy_version = policy_version;
                 ctx.matched_rules.push(rule_id.clone());
+                ctx.action = "allow";
                 ctx.reason = format!("allow:{rule_id}");
+                ctx.allow_bypass = true;
                 Ok(false)
             }
             AdmissionDecision::Block {
@@ -390,9 +478,9 @@ impl ProxyHttp for HxwafProxy {
             } => {
                 ctx.policy_version = policy_version;
                 ctx.matched_rules.extend(matched_rules);
+                send_early_response(session, 403, &ctx.request_id, json_mode, &reason).await?;
                 ctx.action = "block";
                 ctx.reason = reason.clone();
-                send_early_response(session, 403, &ctx.request_id, json_mode, &reason).await?;
                 Ok(true)
             }
             AdmissionDecision::Pass {
@@ -406,9 +494,246 @@ impl ProxyHttp for HxwafProxy {
                     ctx.action = "shadow_block";
                     ctx.reason = "shadow_matched".to_string();
                 }
+
+                if let Some(sem_eval) = self.state.evaluate_semantic_with_flags(
+                    &SemanticRequestInput {
+                        route_id: ctx.route_id.as_deref(),
+                        path: &ctx.path,
+                        raw_query: query_str,
+                        headers: &header_refs,
+                        content_type: None,
+                        body: &[],
+                        backend_profile: ctx.backend_profile,
+                        compat_profile: ctx.compat_profile,
+                        failure_policy: ctx.failure_policy,
+                        mode_override: ctx.semantic_mode,
+                        paranoia_override: ctx.paranoia_level,
+                        max_body_override: Some(ctx.max_body_inspect_bytes),
+                        body_truncated: false,
+                        initial_score: 0,
+                        skip_path_and_headers: false,
+                    },
+                    false,
+                    &mut ctx.overload_skip_recorded,
+                    &mut ctx.semantic_shadow_recorded,
+                ) {
+                    ctx.semantic_score = sem_eval.decision.total_score;
+                    if sem_eval.decision.action == Action::Block {
+                        for src in &sem_eval.matched_sources {
+                            if !ctx.matched_rules.contains(src) {
+                                ctx.matched_rules.push(src.clone());
+                            }
+                        }
+                        if !sem_eval.decision.shadow_only {
+                            let reason =
+                                format!("semantic_blocked:{}", sem_eval.matched_sources.join(","));
+                            send_early_response(session, 403, &ctx.request_id, json_mode, &reason)
+                                .await?;
+                            ctx.action = "block";
+                            ctx.reason = reason;
+                            return Ok(true);
+                        } else if ctx.action == "pass" {
+                            ctx.action = "shadow_semantic";
+                            ctx.reason =
+                                format!("semantic_shadow:{}", sem_eval.matched_sources.join(","));
+                        }
+                    }
+                }
                 Ok(false)
             }
         }
+    }
+
+    async fn request_body_filter(
+        &self,
+        session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        if ctx.fail_open_used
+            || ctx.allow_bypass
+            || ctx.body_inspected
+            || !self
+                .state
+                .semantic_engine
+                .is_enabled_for_route(ctx.semantic_mode)
+            || !is_inspectable_content_type(&ctx.content_type)
+            || self
+                .state
+                .should_shed_semantic(ctx.semantic_mode, ctx.failure_policy)
+        {
+            return Ok(());
+        }
+
+        let ct = if ctx.content_type.is_empty() {
+            None
+        } else {
+            Some(ctx.content_type.as_str())
+        };
+
+        // Single-chunk zero-copy fast path when complete body arrives at once.
+        if ctx.body_inspect_buf.is_empty() && end_of_stream {
+            let chunk_slice: &[u8] = body.as_deref().unwrap_or(&[]);
+            if chunk_slice.is_empty() {
+                ctx.body_inspected = true;
+                return Ok(());
+            }
+            ctx.body_inspected = true;
+            let truncated = chunk_slice.len() > ctx.max_body_inspect_bytes;
+            ctx.body_truncated = truncated;
+            let inspect_slice = &chunk_slice[..chunk_slice.len().min(ctx.max_body_inspect_bytes)];
+            if let Some(sem_eval) = self.state.evaluate_semantic_with_flags(
+                &SemanticRequestInput {
+                    route_id: ctx.route_id.as_deref(),
+                    path: &ctx.path,
+                    raw_query: "",
+                    headers: &[],
+                    content_type: ct,
+                    body: inspect_slice,
+                    backend_profile: ctx.backend_profile,
+                    compat_profile: ctx.compat_profile,
+                    failure_policy: ctx.failure_policy,
+                    mode_override: ctx.semantic_mode,
+                    paranoia_override: ctx.paranoia_level,
+                    max_body_override: Some(ctx.max_body_inspect_bytes),
+                    body_truncated: truncated,
+                    initial_score: ctx.semantic_score,
+                    skip_path_and_headers: true,
+                },
+                true,
+                &mut ctx.overload_skip_recorded,
+                &mut ctx.semantic_shadow_recorded,
+            ) {
+                if sem_eval.decision.action == Action::Block {
+                    for src in &sem_eval.matched_sources {
+                        if !ctx.matched_rules.contains(src) {
+                            ctx.matched_rules.push(src.clone());
+                        }
+                    }
+                    if !sem_eval.decision.shadow_only {
+                        *body = None;
+                        session.set_keepalive(None);
+                        let reason = format!(
+                            "semantic_body_blocked:{}",
+                            sem_eval.matched_sources.join(",")
+                        );
+                        if session.response_written().is_none() {
+                            send_early_response(
+                                session,
+                                403,
+                                &ctx.request_id,
+                                ctx.json_mode,
+                                &reason,
+                            )
+                            .await?;
+                        }
+                        ctx.action = "block";
+                        ctx.reason = reason.clone();
+                        return Err(Error::explain(ErrorType::HTTPStatus(403), reason));
+                    } else if ctx.action == "pass" {
+                        ctx.action = "shadow_semantic";
+                        ctx.reason = format!(
+                            "semantic_shadow_body:{}",
+                            sem_eval.matched_sources.join(",")
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // Multi-chunk path: withhold chunks from upstream via `Some(Bytes::new())` until inspected!
+        let mut overflow_tail: &[u8] = &[];
+        if let Some(chunk) = body.as_ref() {
+            let remaining = ctx
+                .max_body_inspect_bytes
+                .saturating_sub(ctx.body_inspect_buf.len());
+            if remaining > 0 {
+                let take = chunk.len().min(remaining);
+                ctx.body_inspect_buf.reserve(take);
+                ctx.body_inspect_buf.extend_from_slice(&chunk[..take]);
+                if chunk.len() > remaining {
+                    ctx.body_truncated = true;
+                    overflow_tail = &chunk[take..];
+                }
+            } else if !chunk.is_empty() {
+                ctx.body_truncated = true;
+                overflow_tail = chunk.as_ref();
+            }
+        }
+
+        if !(end_of_stream || ctx.body_truncated) {
+            // Withhold chunk without signaling EOF (`None` signals EOF in Pingora).
+            *body = Some(Bytes::new());
+            return Ok(());
+        }
+
+        if ctx.body_inspect_buf.is_empty() && overflow_tail.is_empty() {
+            ctx.body_inspected = true;
+            return Ok(());
+        }
+
+        ctx.body_inspected = true;
+        let mut withheld = std::mem::take(&mut ctx.body_inspect_buf);
+        if let Some(sem_eval) = self.state.evaluate_semantic_with_flags(
+            &SemanticRequestInput {
+                route_id: ctx.route_id.as_deref(),
+                path: &ctx.path,
+                raw_query: "",
+                headers: &[],
+                content_type: ct,
+                body: &withheld,
+                backend_profile: ctx.backend_profile,
+                compat_profile: ctx.compat_profile,
+                failure_policy: ctx.failure_policy,
+                mode_override: ctx.semantic_mode,
+                paranoia_override: ctx.paranoia_level,
+                max_body_override: Some(ctx.max_body_inspect_bytes),
+                body_truncated: ctx.body_truncated,
+                initial_score: ctx.semantic_score,
+                skip_path_and_headers: true,
+            },
+            true,
+            &mut ctx.overload_skip_recorded,
+            &mut ctx.semantic_shadow_recorded,
+        ) {
+            if sem_eval.decision.action == Action::Block {
+                for src in &sem_eval.matched_sources {
+                    if !ctx.matched_rules.contains(src) {
+                        ctx.matched_rules.push(src.clone());
+                    }
+                }
+                if !sem_eval.decision.shadow_only {
+                    *body = None;
+                    session.set_keepalive(None);
+                    let reason = format!(
+                        "semantic_body_blocked:{}",
+                        sem_eval.matched_sources.join(",")
+                    );
+                    if session.response_written().is_none() {
+                        send_early_response(session, 403, &ctx.request_id, ctx.json_mode, &reason)
+                            .await?;
+                    }
+                    ctx.action = "block";
+                    ctx.reason = reason.clone();
+                    return Err(Error::explain(ErrorType::HTTPStatus(403), reason));
+                } else if ctx.action == "pass" {
+                    ctx.action = "shadow_semantic";
+                    ctx.reason = format!(
+                        "semantic_shadow_body:{}",
+                        sem_eval.matched_sources.join(",")
+                    );
+                }
+            }
+        }
+
+        // Release withheld chunks (+ any overflow tail of current chunk) to upstream intact!
+        if !overflow_tail.is_empty() {
+            withheld.extend_from_slice(overflow_tail);
+        }
+        *body = Some(Bytes::from(withheld));
+        Ok(())
     }
 
     async fn upstream_peer(
@@ -489,7 +814,12 @@ impl ProxyHttp for HxwafProxy {
             .response_written()
             .map_or(if e.is_some() { 502 } else { 0 }, |r| r.status.as_u16());
 
-        if e.is_some() {
+        if ctx.action == "block" {
+            self.state
+                .metrics
+                .requests_block
+                .fetch_add(1, Ordering::Relaxed);
+        } else if e.is_some() {
             self.state
                 .metrics
                 .requests_error
@@ -502,11 +832,6 @@ impl ProxyHttp for HxwafProxy {
             self.state
                 .metrics
                 .requests_fail_open
-                .fetch_add(1, Ordering::Relaxed);
-        } else if ctx.action == "block" {
-            self.state
-                .metrics
-                .requests_block
                 .fetch_add(1, Ordering::Relaxed);
         } else {
             self.state

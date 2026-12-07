@@ -68,11 +68,17 @@ pub struct MetricsRegistry {
     pub ratelimit_hotkey_blocks: AtomicU64,
     pub ratelimit_tracked_keys: AtomicU64,
     pub overload_degraded_skips: AtomicU64,
+    pub semantic_blocks: AtomicU64,
+    pub semantic_shadow_hits: AtomicU64,
+    pub semantic_body_truncated: AtomicU64,
+    pub semantic_detector_trips: AtomicU64,
     pub fail_open_active: AtomicBool,
     pub overload_level: AtomicU8,
     pub p2_headers_latency: LatencyHistogram,
     pub p2_ratelimit_latency: LatencyHistogram,
     pub p2_policy_latency: LatencyHistogram,
+    pub p2_semantic_latency: LatencyHistogram,
+    pub p3_body_latency: LatencyHistogram,
     pub total_latency: LatencyHistogram,
 }
 
@@ -99,11 +105,17 @@ impl MetricsRegistry {
             ratelimit_hotkey_blocks: AtomicU64::new(0),
             ratelimit_tracked_keys: AtomicU64::new(0),
             overload_degraded_skips: AtomicU64::new(0),
+            semantic_blocks: AtomicU64::new(0),
+            semantic_shadow_hits: AtomicU64::new(0),
+            semantic_body_truncated: AtomicU64::new(0),
+            semantic_detector_trips: AtomicU64::new(0),
             fail_open_active: AtomicBool::new(false),
             overload_level: AtomicU8::new(0),
             p2_headers_latency: LatencyHistogram::default(),
             p2_ratelimit_latency: LatencyHistogram::default(),
             p2_policy_latency: LatencyHistogram::default(),
+            p2_semantic_latency: LatencyHistogram::default(),
+            p3_body_latency: LatencyHistogram::default(),
             total_latency: LatencyHistogram::default(),
         }
     }
@@ -329,6 +341,50 @@ impl MetricsRegistry {
 
         let _ = writeln!(
             out,
+            "# HELP hxwaf_semantic_blocks_total Requests blocked by v0.4 semantic detection"
+        );
+        let _ = writeln!(out, "# TYPE hxwaf_semantic_blocks_total counter");
+        let _ = writeln!(
+            out,
+            "hxwaf_semantic_blocks_total {}",
+            self.semantic_blocks.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP hxwaf_semantic_shadow_hits_total Requests matched by v0.4 semantic detection in shadow mode"
+        );
+        let _ = writeln!(out, "# TYPE hxwaf_semantic_shadow_hits_total counter");
+        let _ = writeln!(
+            out,
+            "hxwaf_semantic_shadow_hits_total {}",
+            self.semantic_shadow_hits.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP hxwaf_semantic_body_truncated_total Bodies truncated at semantic inspection byte cap"
+        );
+        let _ = writeln!(out, "# TYPE hxwaf_semantic_body_truncated_total counter");
+        let _ = writeln!(
+            out,
+            "hxwaf_semantic_body_truncated_total {}",
+            self.semantic_body_truncated.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP hxwaf_semantic_detector_trips_total Semantic detector circuit breaker trip events"
+        );
+        let _ = writeln!(out, "# TYPE hxwaf_semantic_detector_trips_total counter");
+        let _ = writeln!(
+            out,
+            "hxwaf_semantic_detector_trips_total {}",
+            self.semantic_detector_trips.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
             "# HELP hxwaf_phase_duration_seconds Latency histogram by pipeline phase"
         );
         let _ = writeln!(out, "# TYPE hxwaf_phase_duration_seconds histogram");
@@ -338,6 +394,10 @@ impl MetricsRegistry {
             .render(&mut out, "hxwaf_phase_duration_seconds", "p2_ratelimit");
         self.p2_policy_latency
             .render(&mut out, "hxwaf_phase_duration_seconds", "p2_policy");
+        self.p2_semantic_latency
+            .render(&mut out, "hxwaf_phase_duration_seconds", "p2_semantic");
+        self.p3_body_latency
+            .render(&mut out, "hxwaf_phase_duration_seconds", "p3_body");
         self.total_latency
             .render(&mut out, "hxwaf_phase_duration_seconds", "total");
 

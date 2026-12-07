@@ -1,0 +1,22 @@
+{
+  "id": "crs-920270-protocol-anomalies",
+  "version": 1,
+  "phase": "P2RequestHeaders",
+  "expr": "http.uri matches \"(?i)(%00|%u00|%252527)\"",
+  "action": "block",
+  "score": 6,
+  "paranoia": 1,
+  "mode": "shadow",
+  "owner": "owasp-crs-v4",
+  "canary_percent": 100,
+  "priority": 31,
+  "scope": {},
+  "tests": {
+    "positive": [
+      "/download?name=file.txt%00.png"
+    ],
+    "negative": [
+      "/download?name=report-2026.pdf"
+    ]
+  }
+}

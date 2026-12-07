@@ -1,0 +1,22 @@
+{
+  "id": "crs-942100-sqli-injection",
+  "version": 1,
+  "phase": "P2RequestHeaders",
+  "expr": "any(http.request.args.values[*] matches \"(?i)(union(\\\\+|\\\\s|%20)+(all(\\\\+|\\\\s|%20)+)?select|information_schema\\\\.|(sleep|benchmark|pg_sleep)\\\\s*\\\\(|waitfor\\\\s+delay)\")",
+  "action": "block",
+  "score": 10,
+  "paranoia": 1,
+  "mode": "shadow",
+  "owner": "owasp-crs-v4",
+  "canary_percent": 100,
+  "priority": 35,
+  "scope": {},
+  "tests": {
+    "positive": [
+      "id=1 union all select user from information_schema.tables"
+    ],
+    "negative": [
+      "q=union station ticket"
+    ]
+  }
+}

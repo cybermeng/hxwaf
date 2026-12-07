@@ -3,7 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use hxwaf_config::SemanticModeConfig;
+use hxwaf_core::{Action, FailurePolicy};
 use hxwaf_dsl::EvalContext;
+use hxwaf_engine::SemanticRequestInput;
+use hxwaf_normalize::{is_inspectable_content_type, validate_headers};
 use hxwaf_ratelimit::RateLimitDecision;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
@@ -14,7 +18,6 @@ use tokio::time::timeout;
 use crate::state::{AdmissionDecision, SharedState};
 
 const ADMIN_READ_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_ADMIN_REQ_BYTES: usize = 4096;
 
 pub struct AdminBackgroundService {
     pub listen_addr: String,
@@ -62,27 +65,102 @@ pub async fn serve_admin(
     Ok(())
 }
 
-async fn read_http_head(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(512);
-    let mut chunk = [0u8; 512];
+enum AdminReadOutcome {
+    Empty,
+    HeaderTooLarge,
+    Request {
+        head: String,
+        body: Vec<u8>,
+        body_truncated: bool,
+    },
+}
+
+fn find_head_end(buf: &[u8]) -> Option<(usize, usize)> {
+    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some((p, 4));
+    }
+    if let Some(p) = buf.windows(2).position(|w| w == b"\n\n") {
+        return Some((p, 2));
+    }
+    None
+}
+
+async fn read_http_request(
+    stream: &mut TcpStream,
+    max_head_bytes: usize,
+    max_body_bytes: usize,
+) -> std::io::Result<AdminReadOutcome> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let mut sep: Option<(usize, usize)> = None;
+
     timeout(ADMIN_READ_TIMEOUT, async {
         loop {
+            if let Some(found) = find_head_end(&buf) {
+                sep = Some(found);
+                break;
+            }
+            if buf.len() >= max_head_bytes {
+                break;
+            }
             let n = stream.read(&mut chunk).await?;
             if n == 0 {
                 break;
             }
             buf.extend_from_slice(&chunk[..n]);
-            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n") {
-                break;
-            }
-            if buf.len() >= MAX_ADMIN_REQ_BYTES {
-                break;
-            }
         }
-        Ok(buf)
+        Ok::<(), std::io::Error>(())
     })
     .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "admin read timeout"))?
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "admin read timeout"))??;
+
+    if buf.is_empty() {
+        return Ok(AdminReadOutcome::Empty);
+    }
+    let Some((head_end, sep_len)) = sep.or_else(|| find_head_end(&buf)) else {
+        return Ok(AdminReadOutcome::HeaderTooLarge);
+    };
+
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let hdr_owned = parse_headers_owned(&head);
+    let content_len = hdr_owned
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let initial_body = &buf[head_end + sep_len..];
+    let capture_cap = max_body_bytes.saturating_add(1);
+    let mut body = Vec::with_capacity(content_len.min(capture_cap));
+    let initial_take = initial_body.len().min(capture_cap);
+    body.extend_from_slice(&initial_body[..initial_take]);
+
+    let target_len = content_len.min(capture_cap);
+    if body.len() < target_len {
+        let _ = timeout(ADMIN_READ_TIMEOUT, async {
+            while body.len() < target_len {
+                let n = stream.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                let rem = target_len - body.len();
+                body.extend_from_slice(&chunk[..n.min(rem)]);
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+    }
+
+    let body_truncated = content_len > max_body_bytes || body.len() > max_body_bytes;
+    if body.len() > max_body_bytes {
+        body.truncate(max_body_bytes);
+    }
+
+    Ok(AdminReadOutcome::Request {
+        head,
+        body,
+        body_truncated,
+    })
 }
 
 fn get_query_param(query: &str, key: &str) -> Option<String> {
@@ -253,6 +331,8 @@ impl AdminResponse {
 fn handle_mode_e_authz(
     state: &SharedState,
     headers: &[(&str, &str)],
+    body: &[u8],
+    body_truncated: bool,
     fallback_uri: &str,
 ) -> AdminResponse {
     let req_id = state.next_request_id();
@@ -275,10 +355,58 @@ fn handle_mode_e_authz(
     let uri = find_header_ci(headers, "x-original-uri").unwrap_or(fallback_uri);
     let method = find_header_ci(headers, "x-original-method").unwrap_or("GET");
     let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
-    let route_id = state
-        .config
-        .resolve_route(host, path)
-        .map(|r| r.id.as_str());
+    let route = state.config.resolve_route(host, path);
+    let route_id = route.map(|r| r.id.as_str());
+    let compat_profile = route.map(|r| r.compat_profile).unwrap_or_default();
+    let backend_profile = route.map(|r| r.backend_profile).unwrap_or_default();
+    let failure_policy = route.map(|r| r.failure_policy).unwrap_or_default();
+    let semantic_mode = route.and_then(|r| r.semantic_mode);
+    let paranoia_level = route.and_then(|r| r.paranoia_level);
+    let max_body_inspect = route
+        .and_then(|r| r.max_body_inspect_bytes)
+        .unwrap_or(state.config.semantic.max_body_inspect_bytes)
+        .max(1024);
+
+    if let Err(err) = validate_headers(headers, compat_profile) {
+        let reason = format!("framing_rejected: {err}");
+        state
+            .metrics
+            .framing_rejected
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut resp = AdminResponse::json(
+            400,
+            serde_json::json!({"decision":"block","reason":reason,"request_id":req_id}).to_string(),
+        );
+        resp.extra_headers
+            .push(("X-HXWAF-Decision".into(), "block".into()));
+        resp.extra_headers
+            .push(("X-HXWAF-Request-ID".into(), req_id));
+        return resp;
+    }
+
+    let effective_sem_mode = state.semantic_engine.effective_mode(semantic_mode);
+    if effective_sem_mode == SemanticModeConfig::Enforce
+        || failure_policy == FailurePolicy::FailClosed
+    {
+        if let Some(ce) = find_header_ci(headers, "content-encoding") {
+            let trimmed = ce.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity") {
+                state
+                    .metrics
+                    .framing_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut resp = AdminResponse::json(
+                    415,
+                    serde_json::json!({"decision":"block","reason":"unsupported_content_encoding","request_id":req_id}).to_string(),
+                );
+                resp.extra_headers
+                    .push(("X-HXWAF-Decision".into(), "block".into()));
+                resp.extra_headers
+                    .push(("X-HXWAF-Request-ID".into(), req_id));
+                return resp;
+            }
+        }
+    }
 
     let mut shadow_ratelimit_rule: Option<String> = None;
     match state.check_rate_limit(route_id, client_ip, path, headers) {
@@ -332,7 +460,9 @@ fn handle_mode_e_authz(
         headers,
     };
 
-    match state.evaluate_admission(&eval_ctx) {
+    let mut overload_recorded = false;
+    let mut shadow_recorded = false;
+    match state.evaluate_admission_with_policy(&eval_ctx, failure_policy, &mut overload_recorded) {
         AdmissionDecision::Allow {
             policy_version,
             rule_id,
@@ -392,10 +522,132 @@ fn handle_mode_e_authz(
             if let Some(rl_rule) = shadow_ratelimit_rule {
                 matched_rules.push(rl_rule);
             }
+            let mut sem_score = 0u32;
+            if let Some(sem_eval) = state.evaluate_semantic_with_flags(
+                &SemanticRequestInput {
+                    route_id,
+                    path,
+                    raw_query: query,
+                    headers,
+                    content_type: None,
+                    body: &[],
+                    backend_profile,
+                    compat_profile,
+                    failure_policy,
+                    mode_override: semantic_mode,
+                    paranoia_override: paranoia_level,
+                    max_body_override: Some(max_body_inspect),
+                    body_truncated: false,
+                    initial_score: 0,
+                    skip_path_and_headers: false,
+                },
+                false,
+                &mut overload_recorded,
+                &mut shadow_recorded,
+            ) {
+                sem_score = sem_eval.decision.total_score;
+                if sem_eval.decision.action == Action::Block {
+                    for src in &sem_eval.matched_sources {
+                        if !matched_rules.contains(src) {
+                            matched_rules.push(src.clone());
+                        }
+                    }
+                    if !sem_eval.decision.shadow_only {
+                        let reason =
+                            format!("semantic_blocked:{}", sem_eval.matched_sources.join(","));
+                        let mut resp = AdminResponse::json(
+                            403,
+                            serde_json::json!({
+                                "decision": "block",
+                                "reason": reason,
+                                "matched_rules": matched_rules,
+                                "policy_version": policy_version,
+                                "request_id": req_id,
+                            })
+                            .to_string(),
+                        );
+                        resp.extra_headers
+                            .push(("X-HXWAF-Decision".into(), "block".into()));
+                        resp.extra_headers
+                            .push(("X-HXWAF-Matched-Rules".into(), matched_rules.join(",")));
+                        resp.extra_headers
+                            .push(("X-HXWAF-Policy-Version".into(), policy_version.to_string()));
+                        resp.extra_headers
+                            .push(("X-HXWAF-Request-ID".into(), req_id));
+                        return resp;
+                    }
+                }
+            }
+
+            let ct = find_header_ci(headers, "content-type").unwrap_or("");
+            if !body.is_empty() && is_inspectable_content_type(ct) {
+                let body_slice = &body[..body.len().min(max_body_inspect)];
+                if let Some(sem_eval) = state.evaluate_semantic_with_flags(
+                    &SemanticRequestInput {
+                        route_id,
+                        path,
+                        raw_query: "",
+                        headers: &[],
+                        content_type: if ct.is_empty() { None } else { Some(ct) },
+                        body: body_slice,
+                        backend_profile,
+                        compat_profile,
+                        failure_policy,
+                        mode_override: semantic_mode,
+                        paranoia_override: paranoia_level,
+                        max_body_override: Some(max_body_inspect),
+                        body_truncated: body_truncated || body.len() > max_body_inspect,
+                        initial_score: sem_score,
+                        skip_path_and_headers: true,
+                    },
+                    true,
+                    &mut overload_recorded,
+                    &mut shadow_recorded,
+                ) {
+                    if sem_eval.decision.action == Action::Block {
+                        for src in &sem_eval.matched_sources {
+                            if !matched_rules.contains(src) {
+                                matched_rules.push(src.clone());
+                            }
+                        }
+                        if !sem_eval.decision.shadow_only {
+                            let reason = format!(
+                                "semantic_body_blocked:{}",
+                                sem_eval.matched_sources.join(",")
+                            );
+                            let mut resp = AdminResponse::json(
+                                403,
+                                serde_json::json!({
+                                    "decision": "block",
+                                    "reason": reason,
+                                    "matched_rules": matched_rules,
+                                    "policy_version": policy_version,
+                                    "request_id": req_id,
+                                })
+                                .to_string(),
+                            );
+                            resp.extra_headers
+                                .push(("X-HXWAF-Decision".into(), "block".into()));
+                            resp.extra_headers
+                                .push(("X-HXWAF-Matched-Rules".into(), matched_rules.join(",")));
+                            resp.extra_headers.push((
+                                "X-HXWAF-Policy-Version".into(),
+                                policy_version.to_string(),
+                            ));
+                            resp.extra_headers
+                                .push(("X-HXWAF-Request-ID".into(), req_id));
+                            return resp;
+                        }
+                    }
+                }
+            }
+
             let decision_str = if shadow_hit {
                 "shadow_block"
             } else if matched_rules.iter().any(|r| r.starts_with("ratelimit:")) {
                 "shadow_ratelimit"
+            } else if matched_rules.iter().any(|r| r.starts_with("semantic:")) {
+                "shadow_semantic"
             } else {
                 "pass"
             };
@@ -423,18 +675,31 @@ fn handle_mode_e_authz(
 }
 
 async fn handle_admin_conn(mut stream: TcpStream, state: Arc<SharedState>) -> std::io::Result<()> {
-    let raw = read_http_head(&mut stream).await?;
-    if raw.is_empty() {
-        return Ok(());
-    }
-    let req = String::from_utf8_lossy(&raw);
+    let max_head = state.config.max_header_bytes.max(16 * 1024);
+    let max_body = state.config.semantic.max_body_inspect_bytes.max(1024);
+    let (req, body, body_truncated) =
+        match read_http_request(&mut stream, max_head, max_body).await? {
+            AdminReadOutcome::Empty => return Ok(()),
+            AdminReadOutcome::HeaderTooLarge => {
+                return write_admin_response(
+                    &mut stream,
+                    AdminResponse::json(431, r#"{"error":"request header fields too large"}"#),
+                )
+                .await;
+            }
+            AdminReadOutcome::Request {
+                head,
+                body,
+                body_truncated,
+            } => (head, body, body_truncated),
+        };
     let first_line = req.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
-    if path.starts_with("/admin/") {
+    if path.starts_with("/admin/") || path == "/authz" {
         if let Some(expected_token) = state
             .config
             .admin_auth_token
@@ -499,6 +764,10 @@ async fn handle_admin_conn(mut stream: TcpStream, state: Arc<SharedState>) -> st
                 "emergency_entry_count": em_list.entry_count(),
                 "ratelimit_rules": state.rate_limiter.rule_count(),
                 "ratelimit_tracked_keys": state.rate_limiter.tracked_keys(),
+                "semantic_enabled": state.config.semantic.enabled,
+                "semantic_mode": state.config.semantic.mode,
+                "semantic_paranoia_level": state.semantic_engine.paranoia_level(),
+                "semantic_anomaly_threshold": state.semantic_engine.anomaly_threshold(),
             });
             AdminResponse::json(200, json.to_string())
         }
@@ -600,13 +869,13 @@ async fn handle_admin_conn(mut stream: TcpStream, state: Arc<SharedState>) -> st
             state.clear_emergency_bans();
             AdminResponse::json(200, r#"{"cleared":true}"#)
         }
-        ("GET", "/authz") | ("POST", "/authz") => {
+        (_, "/authz") => {
             let hdr_owned = parse_headers_owned(&req);
             let hdr_refs: Vec<(&str, &str)> = hdr_owned
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            handle_mode_e_authz(&state, &hdr_refs, "/")
+            handle_mode_e_authz(&state, &hdr_refs, &body, body_truncated, "/")
         }
         _ => AdminResponse::plain(404, "not found\n"),
     };
@@ -624,7 +893,9 @@ async fn write_admin_response(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        415 => "Unsupported Media Type",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         _ => "Error",
     };

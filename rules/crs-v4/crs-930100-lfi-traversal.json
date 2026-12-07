@@ -1,0 +1,22 @@
+{
+  "id": "crs-930100-lfi-traversal",
+  "version": 1,
+  "phase": "P2RequestHeaders",
+  "expr": "http.uri matches \"(?i)(\\\\.\\\\./|\\\\.\\\\.\\\\\\\\|%2e%2e%2f|/etc/passwd|/etc/shadow|win\\\\.ini)\"",
+  "action": "block",
+  "score": 9,
+  "paranoia": 1,
+  "mode": "shadow",
+  "owner": "owasp-crs-v4",
+  "canary_percent": 100,
+  "priority": 32,
+  "scope": {},
+  "tests": {
+    "positive": [
+      "/assets/../../etc/passwd"
+    ],
+    "negative": [
+      "/assets/app.bundle.js"
+    ]
+  }
+}

@@ -5,4 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+hxwaf-config = { path = "../hxwaf-config" }
 hxwaf-core = { path = "../hxwaf-core" }
+hxwaf-normalize = { path = "../hxwaf-normalize" }
+serde.workspace = true

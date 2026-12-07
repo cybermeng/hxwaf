@@ -2,8 +2,8 @@
 
 //! HXWAF operator & GitOps CLI v0.2 (`status`, `killswitch`, `drain`, `emergency-ban`, `policy-reload`, `bundle`).
 
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -17,6 +17,8 @@ use hxwaf_bundle::{
     SignedBundleEnvelope, CURRENT_SCHEMA_VERSION,
 };
 use hxwaf_dsl::RuleSpec;
+use hxwaf_telemetry::AccessLogRecord;
+use serde_json::json;
 
 #[derive(Debug, Parser)]
 #[command(name = "hxwafctl", version, about = "HXWAF operator & GitOps CLI")]
@@ -82,6 +84,15 @@ enum Command {
     Bundle {
         #[command(subcommand)]
         sub: BundleCmd,
+    },
+    /// Reconstruct and explain the pipeline decision for a request from access logs or JSON.
+    Explain {
+        #[arg(long)]
+        log_file: Option<PathBuf>,
+        #[arg(long)]
+        request_id: Option<String>,
+        #[arg(long)]
+        record_json: Option<String>,
     },
 }
 
@@ -392,8 +403,152 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             }
         },
+        Command::Explain {
+            log_file,
+            request_id,
+            record_json,
+        } => {
+            let record = load_explain_record(
+                log_file.as_deref(),
+                request_id.as_deref(),
+                record_json.as_deref(),
+            )?;
+            let explanation = explain_record(&record);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&explanation).map_err(|e| e.to_string())?
+            );
+        }
     }
     Ok(())
+}
+
+fn load_explain_record(
+    log_file: Option<&Path>,
+    request_id: Option<&str>,
+    record_json: Option<&str>,
+) -> Result<AccessLogRecord, String> {
+    if let Some(raw) = record_json {
+        return serde_json::from_str::<AccessLogRecord>(raw)
+            .map_err(|e| format!("invalid record JSON: {e}"));
+    }
+    let path = log_file.ok_or_else(|| "specify either --record-json or --log-file".to_string())?;
+    let target_id =
+        request_id.ok_or_else(|| "--request-id is required when reading --log-file".to_string())?;
+    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let reader = BufReader::new(file);
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("read {}: {e}", path.display()))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_str::<AccessLogRecord>(trimmed) {
+            if rec.request_id == target_id {
+                return Ok(rec);
+            }
+        }
+    }
+    Err(format!(
+        "request_id '{target_id}' not found in {}",
+        path.display()
+    ))
+}
+
+fn classify_phase(rec: &AccessLogRecord) -> (&'static str, &'static str) {
+    if rec.fail_open || rec.action == "fail_open" || rec.reason == "global_fail_open" {
+        return (
+            "FailOpen_Bypass",
+            "Global Fail-Open kill switch or route Fail-Open bypassed enforcement.",
+        );
+    }
+    if rec.action == "error" {
+        return (
+            "Proxy_Error",
+            "Proxy encountered an upstream or transport error while serving the request.",
+        );
+    }
+    if rec.reason == "route_not_found" {
+        return (
+            "P0_Routing",
+            "No configured route matched the incoming Host and path.",
+        );
+    }
+    if rec.reason.contains("origin_cloaking") {
+        return (
+            "P0_OriginCloaking",
+            "Direct non-CDN peer IP rejected by Origin Cloaking allowlist.",
+        );
+    }
+    if rec.reason.contains("framing")
+        || rec.reason.contains("smuggling")
+        || rec.reason == "unsupported_content_encoding"
+    {
+        return (
+            "P1_ProtocolFraming",
+            "Malformed framing, encoding, or HTTP smuggling pattern rejected at protocol boundary.",
+        );
+    }
+    if rec.reason.contains("emergency") {
+        return (
+            "P1_5_EmergencyList",
+            "Client IP/CIDR matched active emergency blocklist.",
+        );
+    }
+    if rec.reason.contains("ratelimit") {
+        return (
+            "P1_7_RateLimit",
+            "GCRA rate-limiter exhausted burst/steady quota for this route/key.",
+        );
+    }
+    if rec.reason.starts_with("allow:") {
+        return (
+            "P2_AdmissionDSL_Allow",
+            "Matched an explicit admission DSL allow rule.",
+        );
+    }
+    if rec.reason.contains("policy_blocked")
+        || rec.reason == "overload_fail_closed"
+        || rec.action == "shadow_block"
+    {
+        return (
+            "P2_AdmissionDSL",
+            "Matched compiled admission DSL rule in active policy bundle.",
+        );
+    }
+    if rec.reason.contains("semantic") || rec.action == "shadow_semantic" {
+        return (
+            "P3_SemanticEngine",
+            "Semantic SQLi/XSS/CMDi anomaly score reached threshold (or Shadow hit).",
+        );
+    }
+    (
+        "Upstream_Clean",
+        "Request passed all WAF phases and was forwarded to upstream.",
+    )
+}
+
+fn explain_record(rec: &AccessLogRecord) -> serde_json::Value {
+    let (phase, summary) = classify_phase(rec);
+    json!({
+        "request_id": rec.request_id,
+        "ts_ms": rec.ts_ms,
+        "client_ip": rec.client_ip,
+        "peer_ip": rec.peer_ip,
+        "cdn_vendor": rec.cdn_vendor,
+        "host": rec.host,
+        "method": rec.method,
+        "path": rec.path,
+        "status": rec.status,
+        "policy_version": rec.policy_version,
+        "fail_open": rec.fail_open,
+        "duration_us": rec.duration_us,
+        "deciding_phase": phase,
+        "final_action": rec.action,
+        "reason": rec.reason,
+        "matched_rules": rec.matched_rules,
+        "summary": summary,
+    })
 }
 
 fn main() -> ExitCode {
@@ -418,5 +573,36 @@ mod tests {
             percent_encode("emergency attack block"),
             "emergency%20attack%20block"
         );
+    }
+
+    #[test]
+    fn explain_reconstructs_semantic_and_origin_cloaking_decisions() {
+        let sem_json = r#"{"ts_ms":1700000000000,"request_id":"req-sem-1","traceparent":null,"peer_ip":"127.0.0.1","client_ip":"198.51.100.10","cdn_vendor":"cdn-a","host":"api.example.com","method":"POST","path":"/v1/echo","status":403,"action":"block","reason":"semantic_body_blocked:semantic:sqli:raw:union-select","upstream":null,"duration_us":320,"fail_open":false,"policy_version":4,"matched_rules":["semantic:sqli:raw:union-select"]}"#;
+        let rec = load_explain_record(None, None, Some(sem_json)).unwrap();
+        let exp = explain_record(&rec);
+        assert_eq!(exp["deciding_phase"], "P3_SemanticEngine");
+        assert_eq!(exp["final_action"], "block");
+        assert_eq!(exp["policy_version"], 4);
+
+        let cloak_json = r#"{"ts_ms":1700000000001,"request_id":"req-cloak-1","traceparent":null,"peer_ip":"203.0.113.99","client_ip":"203.0.113.99","cdn_vendor":null,"host":"cloaked.example.com","method":"GET","path":"/secret","status":403,"action":"block","reason":"origin_cloaking_denied","upstream":null,"duration_us":15,"fail_open":false,"policy_version":4,"matched_rules":[]}"#;
+        let rec2 = load_explain_record(None, None, Some(cloak_json)).unwrap();
+        let exp2 = explain_record(&rec2);
+        assert_eq!(exp2["deciding_phase"], "P0_OriginCloaking");
+
+        let fo_json = r#"{"ts_ms":1700000000002,"request_id":"req-fo-1","traceparent":null,"peer_ip":"127.0.0.1","client_ip":"127.0.0.1","cdn_vendor":null,"host":"api.example.com","method":"GET","path":"/ok","status":200,"action":"fail_open","reason":"global_fail_open","upstream":"127.0.0.1:8080","duration_us":10,"fail_open":true,"policy_version":4,"matched_rules":[]}"#;
+        let allow_json = r#"{"ts_ms":1700000000003,"request_id":"req-allow-1","traceparent":null,"peer_ip":"127.0.0.1","client_ip":"127.0.0.1","cdn_vendor":null,"host":"api.example.com","method":"GET","path":"/health","status":200,"action":"allow","reason":"allow:whitelist-health","upstream":"127.0.0.1:8080","duration_us":12,"fail_open":false,"policy_version":4,"matched_rules":["whitelist-health"]}"#;
+        let tmp_log =
+            std::env::temp_dir().join(format!("hxwafctl-explain-{}.log", std::process::id()));
+        fs::write(&tmp_log, format!("{fo_json}\n{allow_json}\n")).unwrap();
+
+        let rec_fo = load_explain_record(Some(&tmp_log), Some("req-fo-1"), None).unwrap();
+        assert_eq!(explain_record(&rec_fo)["deciding_phase"], "FailOpen_Bypass");
+
+        let rec_allow = load_explain_record(Some(&tmp_log), Some("req-allow-1"), None).unwrap();
+        assert_eq!(
+            explain_record(&rec_allow)["deciding_phase"],
+            "P2_AdmissionDSL_Allow"
+        );
+        let _ = fs::remove_file(&tmp_log);
     }
 }

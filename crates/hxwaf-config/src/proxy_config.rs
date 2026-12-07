@@ -6,7 +6,7 @@ use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
-use hxwaf_core::{BackendProfile, CompatProfile};
+use hxwaf_core::{BackendProfile, CompatProfile, FailurePolicy};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -54,6 +54,14 @@ pub struct RouteConfig {
     pub backend_profile: BackendProfile,
     #[serde(default)]
     pub sticky_cookie: Option<String>,
+    #[serde(default)]
+    pub failure_policy: FailurePolicy,
+    #[serde(default)]
+    pub semantic_mode: Option<SemanticModeConfig>,
+    #[serde(default)]
+    pub paranoia_level: Option<u8>,
+    #[serde(default)]
+    pub max_body_inspect_bytes: Option<usize>,
     pub upstreams: Vec<UpstreamConfig>,
 }
 
@@ -142,6 +150,75 @@ pub struct HotKeySyncConfigSection {
     pub node_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticModeConfig {
+    Off,
+    #[default]
+    Shadow,
+    Enforce,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticExemptionConfig {
+    pub id: String,
+    #[serde(default)]
+    pub route_id: Option<String>,
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    pub field_pattern: String,
+    #[serde(default)]
+    pub detectors: Vec<String>,
+}
+
+fn default_semantic_paranoia_level() -> u8 {
+    1
+}
+
+fn default_semantic_anomaly_threshold() -> u32 {
+    10
+}
+
+fn default_semantic_max_body_bytes() -> usize {
+    128 * 1024
+}
+
+fn default_semantic_max_panics() -> usize {
+    3
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticConfigSection {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: SemanticModeConfig,
+    #[serde(default = "default_semantic_paranoia_level")]
+    pub paranoia_level: u8,
+    #[serde(default = "default_semantic_anomaly_threshold")]
+    pub anomaly_threshold: u32,
+    #[serde(default = "default_semantic_max_body_bytes")]
+    pub max_body_inspect_bytes: usize,
+    #[serde(default = "default_semantic_max_panics")]
+    pub max_panics_before_trip: usize,
+    #[serde(default)]
+    pub exemptions: Vec<SemanticExemptionConfig>,
+}
+
+impl Default for SemanticConfigSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: SemanticModeConfig::Shadow,
+            paranoia_level: default_semantic_paranoia_level(),
+            anomaly_threshold: default_semantic_anomaly_threshold(),
+            max_body_inspect_bytes: default_semantic_max_body_bytes(),
+            max_panics_before_trip: default_semantic_max_panics(),
+            exemptions: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyConfig {
     pub listen: String,
@@ -174,6 +251,8 @@ pub struct ProxyConfig {
     pub hot_key_sync: HotKeySyncConfigSection,
     #[serde(default = "default_true")]
     pub overload_auto_enabled: bool,
+    #[serde(default)]
+    pub semantic: SemanticConfigSection,
     pub routes: Vec<RouteConfig>,
 }
 
@@ -520,16 +599,92 @@ impl ProxyConfig {
             }
         }
 
+        if !(1..=4).contains(&self.semantic.paranoia_level) {
+            return Err(ConfigLoadError::Validation(format!(
+                "semantic.paranoia_level must be between 1 and 4, got {}",
+                self.semantic.paranoia_level
+            )));
+        }
+        if self.semantic.anomaly_threshold == 0 || self.semantic.anomaly_threshold > 100 {
+            return Err(ConfigLoadError::Validation(format!(
+                "semantic.anomaly_threshold must be between 1 and 100, got {}",
+                self.semantic.anomaly_threshold
+            )));
+        }
+        const MAX_SEMANTIC_BODY_BYTES: usize = 16 * 1024 * 1024;
+        if !(1024..=MAX_SEMANTIC_BODY_BYTES).contains(&self.semantic.max_body_inspect_bytes) {
+            return Err(ConfigLoadError::Validation(format!(
+                "semantic.max_body_inspect_bytes must be between 1024 and {MAX_SEMANTIC_BODY_BYTES}, got {}",
+                self.semantic.max_body_inspect_bytes
+            )));
+        }
+        if self.semantic.max_panics_before_trip == 0 {
+            return Err(ConfigLoadError::Validation(
+                "semantic.max_panics_before_trip must be >= 1".to_string(),
+            ));
+        }
+        let mut seen_ex_ids = std::collections::HashSet::new();
+        for ex in &self.semantic.exemptions {
+            if ex.id.trim().is_empty() || ex.field_pattern.trim().is_empty() {
+                return Err(ConfigLoadError::Validation(
+                    "semantic exemption id and field_pattern must not be empty".to_string(),
+                ));
+            }
+            if !seen_ex_ids.insert(ex.id.as_str()) {
+                return Err(ConfigLoadError::Validation(format!(
+                    "duplicate semantic exemption id '{}'",
+                    ex.id
+                )));
+            }
+            if ex.field_pattern.trim() == "*" {
+                return Err(ConfigLoadError::Validation(format!(
+                    "semantic exemption '{}' field_pattern must not be bare '*'",
+                    ex.id
+                )));
+            }
+            for det in &ex.detectors {
+                if !matches!(det.to_ascii_lowercase().as_str(), "sqli" | "xss" | "cmdi") {
+                    return Err(ConfigLoadError::Validation(format!(
+                        "semantic exemption '{}' references unknown detector '{}'",
+                        ex.id, det
+                    )));
+                }
+            }
+            if let Some(prefix) = &ex.path_prefix {
+                if !prefix.starts_with('/') || prefix.contains("..") || prefix.contains("//") {
+                    return Err(ConfigLoadError::Validation(format!(
+                        "semantic exemption '{}' path_prefix '{}' must start with '/' without '..' or '//'",
+                        ex.id, prefix
+                    )));
+                }
+            }
+            if let Some(rid) = &ex.route_id {
+                if !self.routes.iter().any(|r| r.id == *rid) {
+                    return Err(ConfigLoadError::Validation(format!(
+                        "semantic exemption '{}' references unknown route_id '{}'",
+                        ex.id, rid
+                    )));
+                }
+            }
+        }
+
         if self.routes.is_empty() {
             return Err(ConfigLoadError::Validation(
                 "at least one route must be configured".to_string(),
             ));
         }
+        let mut seen_route_ids = std::collections::HashSet::new();
         for route in &self.routes {
             if route.id.trim().is_empty() || route.host.trim().is_empty() {
                 return Err(ConfigLoadError::Validation(
                     "route id and host must not be empty".to_string(),
                 ));
+            }
+            if !seen_route_ids.insert(route.id.as_str()) {
+                return Err(ConfigLoadError::Validation(format!(
+                    "duplicate route id '{}'",
+                    route.id
+                )));
             }
             if route.upstreams.is_empty() {
                 return Err(ConfigLoadError::Validation(format!(
@@ -542,6 +697,22 @@ impl ProxyConfig {
                     "route '{}' path_prefix must start with '/'",
                     route.id
                 )));
+            }
+            if let Some(pl) = route.paranoia_level {
+                if !(1..=4).contains(&pl) {
+                    return Err(ConfigLoadError::Validation(format!(
+                        "route '{}' paranoia_level must be between 1 and 4, got {pl}",
+                        route.id
+                    )));
+                }
+            }
+            if let Some(limit) = route.max_body_inspect_bytes {
+                if !(1024..=MAX_SEMANTIC_BODY_BYTES).contains(&limit) {
+                    return Err(ConfigLoadError::Validation(format!(
+                        "route '{}' max_body_inspect_bytes must be between 1024 and {MAX_SEMANTIC_BODY_BYTES}",
+                        route.id
+                    )));
+                }
             }
             for up in &route.upstreams {
                 validate_host_port(&up.addr).map_err(|reason| {

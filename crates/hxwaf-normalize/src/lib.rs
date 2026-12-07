@@ -1,6 +1,22 @@
 #![forbid(unsafe_code)]
 
-//! HTTP protocol compliance checks (anti-smuggling) and bounded recursive normalization.
+//! HTTP protocol compliance checks (anti-smuggling), bounded recursive normalization,
+//! backend HPP parser profiles, and bounded body decoding.
+
+pub mod body;
+pub mod decoder;
+pub mod hpp;
+
+pub use body::{
+    is_inspectable_content_type, parse_bounded_body, BodyContentKind, BodyField, BodyParseLimits,
+    ParsedBody,
+};
+pub use decoder::{decode_gbk_or_utf8, fold_sql_inline_comments, normalize_value, NormalizedValue};
+pub use hpp::{
+    normalize_path_for_backend, normalize_path_for_backend_detailed,
+    parse_query_params_for_backend, parse_query_params_for_backend_budgeted, HppResult,
+    ParamSource, ParsedParam,
+};
 
 use hxwaf_core::CompatProfile;
 use thiserror::Error;
@@ -9,6 +25,8 @@ use thiserror::Error;
 pub enum FramingError {
     #[error("conflicting duplicate Content-Length headers")]
     ConflictingContentLength,
+    #[error("duplicate Content-Type headers")]
+    DuplicateContentType,
     #[error("invalid Content-Length value")]
     InvalidContentLength,
     #[error("invalid or unsupported Transfer-Encoding header")]
@@ -76,6 +94,7 @@ pub fn validate_headers(
 ) -> Result<(), FramingError> {
     let mut seen_cl: Option<&str> = None;
     let mut seen_te = false;
+    let mut seen_ct = false;
 
     for &(name, value) in headers {
         if name.bytes().any(|b| b < 0x20 || b == 0x7F)
@@ -89,7 +108,12 @@ pub fn validate_headers(
         if compat == CompatProfile::Strict && name.contains('_') {
             return Err(FramingError::UnderscoreHeaderRejected);
         }
-        if name.eq_ignore_ascii_case("content-length") {
+        if name.eq_ignore_ascii_case("content-type") {
+            if seen_ct {
+                return Err(FramingError::DuplicateContentType);
+            }
+            seen_ct = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
             let trimmed = value.trim();
             if trimmed.is_empty()
                 || !trimmed.bytes().all(|b| b.is_ascii_digit())

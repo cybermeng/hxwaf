@@ -30,6 +30,21 @@ burst = 2
 mode = "enforce"
 hot_key_sync = false
 
+[semantic]
+enabled = true
+mode = "enforce"
+paranoia_level = 1
+anomaly_threshold = 8
+max_body_inspect_bytes = 131072
+max_panics_before_trip = 3
+
+[[semantic.exemptions]]
+id = "smoke-exempt-rich-html"
+route_id = "api-balanced"
+path_prefix = "/v1"
+field_pattern = "body.json.rich_text*"
+detectors = ["xss"]
+
 [[trusted_hops]]
 vendor = "cdn-a"
 cidrs = ["127.0.0.0/8"]

